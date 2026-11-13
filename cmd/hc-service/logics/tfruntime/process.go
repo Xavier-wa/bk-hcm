@@ -259,9 +259,9 @@ func (m *ProcessManager) Close() error {
 	return err
 }
 
-func (m *ProcessManager) detach(executor *PluginExecutor) {
+func (m *ProcessManager) detach(exec *executor.PluginExecutor) {
 	m.mu.Lock()
-	if m.executor == executor {
+	if m.executor == exec {
 		m.executor = nil
 	}
 	m.mu.Unlock()
