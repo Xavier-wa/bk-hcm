@@ -47,6 +47,15 @@ const (
 	// TFPluginDefaultMinPort 与 TFPluginDefaultMaxPort 是未配置端口范围时的握手端口。
 	TFPluginDefaultMinPort = 40000
 	TFPluginDefaultMaxPort = 40999
+
+	// TFPluginDiagNoImportedResource 导入资源时插件返回空 Imported 列表的错误诊断文案。
+	TFPluginDiagNoImportedResource = "provider returned no imported resource"
+	// TFPluginDiagImportNonExistent 导入资源后 ReadResource 返回空状态（远端对象不存在）的错误诊断文案。
+	TFPluginDiagImportNonExistent = "cannot import non-existent remote object"
+	// TFPluginDiagNullDataSourceState 读取数据源时插件返回空状态的错误诊断文案。
+	TFPluginDiagNullDataSourceState = "provider produced a null state for data source"
+	// TFPluginDiagStateNotWhollyKnown 读取数据源返回的状态中仍包含未知值时的错误诊断文案。
+	TFPluginDiagStateNotWhollyKnown = "provider produced a state value that is not wholly known"
 )
 
 // TF 插件进程池默认配置与超时常量

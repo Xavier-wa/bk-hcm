@@ -102,7 +102,7 @@ func (s *Service) initIaCPlugin() error {
 		CheckInterval:    time.Duration(cfg.HTTP.CheckIntervalSeconds) * time.Second,
 		FailureThreshold: int(cfg.HTTP.CheckFailureThreshold),
 	})
-	s.pluginRouter = router.New(s.clientSet.DataService(), schemaMgr, httpPlugin)
+	s.pluginRouter = router.New(dataCli, schemaMgr, httpPlugin, poolRegistry, entries)
 
 	s.iacPlugin = &iacPluginManager{
 		plugins:      entries,
