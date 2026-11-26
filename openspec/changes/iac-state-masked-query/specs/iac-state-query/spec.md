@@ -2,81 +2,69 @@
 
 ## Purpose
 
-规定业务侧按仓库分页查看受管实例摘要，以及按插件 Schema 脱敏后查看单实例详情的行为，避免暂存记录、跨业务记录和明文密钥被读出。
+在 `iac-server` 中提供仓库维度的受管实例状态只读查询能力（`ListState` 摘要分页列表与 `GetState` 脱敏详情），确保导入暂存态隔离、跨租户与跨仓库访问隔离，并基于插件 Schema 对敏感属性执行 Fail-Closed 递归脱敏与内部私有字段剥离。
 
 ## ADDED Requirements
 
-### Requirement: 分页返回已生效状态摘要
+### Requirement: 分页查询仓库受管状态摘要列表
+系统 SHALL 在 `iac-server` 提供 `POST /api/v1/iac/repository/{repository_id}/state/list`（`ListState`）只读接口，先校验 `repository_id` 在 `iac_repository` 中存在且归属当前请求租户（`tenant_id`），再按 `repository_id` 隔离查询并默认强制过滤 `import_from_spec_id == ""`，分页返回受管实例摘要列表且 MUST NOT 返回 `state`、`private` 或 `extra` 字段。
 
-`POST /api/v1/iac/repo/{repo_id}/state/list` SHALL 只返回同时满足调用上下文 `tenant_id`、请求 `bk_biz_id`、路径 `repo_id` 且 `import_from_spec_id=""` 的记录，并按请求分页。每条摘要 SHALL 包含 `id`、`block_id`、`kind`、`has_current`、`plugin`、`plugin_instance_id`、`type_name`、`deposed_count`、`deposed_keys`、`last_flow_id`、`updated_at`。响应 SHALL NOT 包含实例属性、`private` 或 `identity`。`bk_biz_id` 缺失或小于等于 0 时 SHALL 返回 `InvalidParameter`。
+#### Scenario: 仓库不存在或跨租户返回 404
+- **WHEN** 路径参数 `repository_id` 在 `iac_repository` 中不存在或归属其他租户，客户端调用 `ListState`
+- **THEN** 系统返回资源不存在错误（`RecordNotFound` / HTTP 404）
 
-#### Scenario: 摘要不带实例属性
+#### Scenario: 正常分页返回受管状态摘要
+- **WHEN** 客户端以合法 `repository_id` 与分页参数调用 `ListState`
+- **THEN** 系统返回 `details` 列表，每条摘要包含 `id`、`repository_id`、`block_id`、`kind`、`has_current`、`plugin`、`plugin_instance_id`、`type_name`、`deposed_count`、`deposed_keys`、`last_flow_id` 与 `updated_at`，且不包含 `state`、`private` 或 `extra`
 
-- **WHEN** 已生效记录的 `current` 含 `password` 与 `private`，调用方按该仓库和业务查询第一页
-- **THEN** 对应摘要 SHALL 包含 `has_current=true` 以及 `current` 上的插件三元组，且响应正文 SHALL NOT 出现 `password`、`private` 或实例属性对象
+#### Scenario: Current 为空但 Deposed 非空时的摘要提取
+- **WHEN** 某条已生效记录的 `current` 为 `NULL` 且 `deposed` 非空（如含 `k-1`）
+- **THEN** 摘要中 `has_current` 为 `false`，`deposed_count` 为 `deposed` 键数量，`deposed_keys` 为排序后的键列表，`plugin_instance_id` 取行级字段，`plugin` 与 `type_name` 从 `deposed` 中的旧实例提取
 
-#### Scenario: 当前槽位为空时摘要仍给出插件身份
+#### Scenario: 暂存态与跨仓库跨租户记录不可见
+- **WHEN** 仓库中存在 `import_from_spec_id != ""` 的暂存记录，或其他仓库/其他租户的状态记录
+- **THEN** `ListState` 响应中不包含这些记录；当客户端在过滤条件中尝试覆盖 `repository_id` 或 `import_from_spec_id` 时，服务端强制条件仍生效，不越权返回
 
-- **WHEN** 已生效记录的 `current` 为空，且 `deposed` 中有一个旧实例
-- **THEN** `has_current` SHALL 为 `false`，`deposed_count` SHALL 为该旧实例个数，插件三元组 SHALL 取自该旧实例，`deposed_keys` SHALL 按字典序返回
+### Requirement: 查询单个受管实例状态详情并剥离私有字段
+系统 SHALL 在 `iac-server` 提供 `GET /api/v1/iac/repository/{repository_id}/state/{state_id}`（`GetState`）只读接口，校验 `repository_id` 归属当前租户且记录同时匹配当前 `tenant_id`、路径参数 `repository_id`、主键 `state_id` 与 `import_from_spec_id == ""`，返回包含 `current` 与 `deposed` 的实例详情，并 MUST 从 `current` 及所有 `deposed` 实例中剥离 `private` 字段；`extra` 字段原样返回不参与敏感脱敏。
 
-#### Scenario: 暂存记录不出现在列表
+#### Scenario: 查询合法已生效实例详情成功
+- **WHEN** 目标 `state_id` 属于当前租户与指定 `repository_id` 且 `import_from_spec_id == ""`，客户端调用 `GetState`
+- **THEN** 系统返回完整详情（含 `id`、`repository_id`、`block_id`、`kind`、`plugin_instance_id`、`last_flow_id`、`current`、`deposed`），响应 JSON 中 `current` 与各 `deposed` 实例均不包含 `private` 字段，`extra` 原样保留
 
-- **WHEN** 同仓库存在 `import_from_spec_id="spec-001"` 的记录
-- **THEN** 列表 SHALL NOT 包含该记录
+#### Scenario: 记录不存在、跨仓库/租户或处于暂存态返回 404
+- **WHEN** `repository_id` 或 `state_id` 不存在、归属其他 `repository_id` 或其他 `tenant_id`、或处于 `import_from_spec_id != ""` 暂存态
+- **THEN** `GetState` 返回资源不存在错误（`RecordNotFound` / HTTP 404）
 
-### Requirement: 按 Schema 返回脱敏详情
+### Requirement: 基于插件 Schema 的敏感属性递归脱敏
+`GetState` 在返回 `current` 与 `deposed` 实例前 SHALL 根据每个实例的 `plugin` 查询 `iac_plugin` 中状态为 `enabled` 的插件版本，再按 `(plugin_name, plugin_version)` 查询插件 Schema 获取对应资源或数据源的 Schema 定义，递归将 `state` 中所有标记为 `sensitive = true` 的属性值替换为固定占位符 `"(sensitive value)"`。
 
-`GET /api/v1/iac/repo/{repo_id}/state/{state_id}?bk_biz_id={bk_biz_id}` SHALL 在归属匹配且记录已生效时返回 `current` 与 `deposed`。系统 SHALL 按该槽位的插件、类型和 `kind` 对照 Schema，把 `sensitive=true` 的属性（含嵌套属性）替换为字符串 `"(sensitive value)"`，并移除 `private`。非敏感属性和 `identity` SHALL 保留。`bk_biz_id` 缺失或小于等于 0 时 SHALL 返回 `InvalidParameter`。
+#### Scenario: 顶层与嵌套敏感属性被全量脱敏
+- **WHEN** 受管实例 `current.state` 或 `deposed[key].state` 包含顶层 `sensitive = true` 字段（如 `password`）及嵌套块或嵌套对象中的 `sensitive = true` 字段
+- **THEN** `GetState` 响应中所有敏感属性值均被替换为 `"(sensitive value)"`，非敏感属性与 `extra` 保持原值不变
 
-#### Scenario: 敏感字段被替换且 private 被移除
+#### Scenario: Data Source 按 data_source_schemas 脱敏
+- **WHEN** 受管实例记录的 `kind` 为 `data`
+- **THEN** 系统从插件 Schema 的 `data_source_schemas[type_name]` 读取字段敏感标记并对 `state` 执行递归脱敏
 
-- **WHEN** 实例属性含 Schema 标记为敏感的 `password`，同时槽位带有 `private`
-- **THEN** 响应中 `password` SHALL 为 `"(sensitive value)"`，且该槽位 SHALL NOT 包含 `private`
+#### Scenario: 含多个 Deposed 实例时逐一脱敏
+- **WHEN** 记录同时包含 `current` 与一条或多条 `deposed` 实例
+- **THEN** 系统对 `current` 及每条 `deposed` 实例分别按其 `plugin` 与 `type_name` 执行敏感属性脱敏与 `private` 剥离
 
-#### Scenario: 嵌套敏感属性同样脱敏
+### Requirement: 插件 Schema 不可用时执行 Fail-Closed 拦截
+当 `GetState` 无法获取目标实例对应的权威插件 Schema 时，系统 MUST 中止响应并返回错误，严禁降级返回任何未脱敏明文状态。
 
-- **WHEN** 实例属性的嵌套对象里有 Schema 标记为敏感的字段
-- **THEN** 该嵌套字段 SHALL 被替换为 `"(sensitive value)"`，同层非敏感字段 SHALL 保持原值
+#### Scenario: 插件无 enabled 版本或未注册时拒绝返回
+- **WHEN** 实例的 `plugin` 在 `iac_plugin` 中不存在或没有 `state = "enabled"` 的版本记录
+- **THEN** `GetState` 返回错误，响应体中不包含任何 `state` 明文内容
 
-#### Scenario: 待销毁槽位按各自类型脱敏
+#### Scenario: 插件 Schema 缺失、类型未定义或查询失败时拒绝返回
+- **WHEN** 插件 Schema 查无 `(plugin_name, plugin_version)` 记录、Schema 中缺少目标 `type_name` 定义、或下游查询报错
+- **THEN** `GetState` 返回错误，绝不返回未脱敏的 `current` 或 `deposed` 明文
 
-- **WHEN** `deposed` 中的旧实例含敏感属性
-- **THEN** 该旧实例 SHALL 按它自己的插件类型完成同样的替换与 `private` 移除
+### Requirement: 对外接口只读约束
+`iac-server` 对外关于 `iac_state` 的路由 SHALL 仅暴露只读查询接口（`ListState` 与 `GetState`），不对外暴露直接写入、覆盖或删除状态记录的 HTTP 端点。
 
-### Requirement: Schema 不可用时拒绝返回明文
-
-无法取得对应 Schema、Schema 中不存在该类型，或属性结构不足以判断是否敏感时，详情接口 SHALL 返回错误。错误响应 SHALL NOT 包含原始实例属性或 `private`。
-
-#### Scenario: Schema 查询失败
-
-- **WHEN** 查询详情时插件 Schema 不可用
-- **THEN** 系统 SHALL 返回错误，且响应 SHALL NOT 包含原始 `password` 或 `private`
-
-### Requirement: 跨业务、不存在和暂存详情统一不可见
-
-详情或列表在租户、业务或仓库不匹配，记录不存在，或记录仍为暂存态时，系统 SHALL 返回 `RecordNotFound`。这类响应 SHALL NOT 暴露该记录是否存在于其他业务。本能力 SHALL NOT 提供修改或删除状态的对外接口。
-
-#### Scenario: 跨业务查询详情
-
-- **WHEN** 记录属于业务 `213`，调用方以业务 `214` 请求该 `state_id`
-- **THEN** 系统 SHALL 返回 `RecordNotFound`，且响应 SHALL NOT 包含实例属性
-
-#### Scenario: 暂存记录按主键查询
-
-- **WHEN** `state_id` 存在但 `import_from_spec_id` 非空
-- **THEN** 系统 SHALL 返回 `RecordNotFound`
-
-#### Scenario: 暂存转正后可查详情
-
-- **WHEN** 同一记录的 `import_from_spec_id` 被清空为 `""` 后，以正确的业务和仓库查询
-- **THEN** 系统 SHALL 返回脱敏后的详情
-
-### Requirement: 列表与详情满足读取时延
-
-在单个仓库有 2000 条已生效状态记录时，列表接口与详情接口在 50 并发、持续 60 秒的压测下，P99 响应时间 SHALL 小于 500ms，且错误率 SHALL 为 0。
-
-#### Scenario: 分页列表与主键详情压测
-
-- **WHEN** 对含 2000 条已生效记录的仓库以 50 并发分别压测列表第一页和单条详情 60 秒
-- **THEN** 两个接口的 P99 SHALL 均小于 500ms，且错误率 SHALL 为 0
+#### Scenario: 仅注册只读查询路由
+- **WHEN** `iac-server` 初始化并挂载 State 服务路由
+- **THEN** 仅注册 `POST /api/v1/iac/repository/{repository_id}/state/list` 与 `GET /api/v1/iac/repository/{repository_id}/state/{state_id}` 两个只读端点

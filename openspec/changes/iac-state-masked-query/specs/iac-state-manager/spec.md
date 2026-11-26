@@ -2,124 +2,97 @@
 
 ## Purpose
 
-规定仓库级受管实例状态的读取、依赖输出提取，以及 Apply 写回时 `current` 与 `deposed` 两个槽位的演进，使编排器能对账、传递上游输出并在替换中断后继续清理旧实例。
+提供 IaC 受管实例状态（`iac_state`）的持久化存储、批量数据访问接口与无状态状态管理器（`StateManager`），统一管理仓库级受管资源的 `current` 与 `deposed` 状态流转、依赖状态读取、先建后删替换、销毁清理与导入暂存态隔离。
 
 ## ADDED Requirements
 
-### Requirement: 已生效状态按仓库读取
+### Requirement: 仓库级状态记录持久化与唯一性约束
+系统 SHALL 在 `iac_state` 表中按 `(repository_id, block_id)` 唯一键持久化存储受管实例状态记录，启用多租户 `tenant_id` 隔离，并将 `kind` 限定为 `resource` 或 `data`、`deposed` 默认为 `{}`、`import_from_spec_id` 默认为空字符串 `""`。数据服务层 MUST 提供单数路由的批量创建、批量更新、批量删除与列表查询接口。
 
-系统 SHALL 按 `repo_id` 返回已生效状态记录，且每条记录的 `import_from_spec_id` 为空字符串。调用方传入非空 `block_id` 列表时，结果 SHALL 只包含这些地址。没有匹配记录时 SHALL 返回空结果且不视为错误。同一 `(repo_id, block_id)` SHALL 最多存在一条记录。
+#### Scenario: 创建合法状态记录成功
+- **WHEN** 调用批量创建接口写入包含合法 `repository_id`、`block_id`、`plugin_instance_id`、`kind`（`resource` 或 `data`）与 `current` 的状态记录
+- **THEN** 系统生成主键 `id` 并成功落库，`deposed` 默认保存为空 JSON 对象 `{}`，`import_from_spec_id` 默认为空字符串 `""`
 
-#### Scenario: 全量读取时跳过暂存记录
+#### Scenario: 同仓库重复 block_id 写入被拒绝
+- **WHEN** 同一 `repository_id` 下已存在相同 `block_id` 的状态记录，再次执行批量创建写入该 `(repository_id, block_id)`
+- **THEN** 系统返回数据重复错误（`RecordDuplicated`），不覆盖既有记录
 
-- **WHEN** 仓库同时存在 `import_from_spec_id=""` 的记录和 `import_from_spec_id="spec-001"` 的记录，且调用方未指定 `block_id`
-- **THEN** 结果 SHALL 只包含已生效记录，不包含 `spec-001` 那条记录
+#### Scenario: 非法 kind 或超限批量请求被拒绝
+- **WHEN** 传入 `kind` 非 `resource`/`data` 的记录，或单次批量操作条数超过系统上限
+- **THEN** 系统返回参数校验错误（`InvalidParameter`），拒绝写入数据库
 
-#### Scenario: 按地址过滤
+### Requirement: 查询仓库已生效受管状态
+状态管理器 SHALL 提供 `GetRepositoryStates(kt, repositoryID, blockIDs)` 方法，查询指定仓库下所有已正式生效（`import_from_spec_id == ""`）的状态记录，并以 `map[block_id]*StateRecord` 形式返回；当无匹配记录时 MUST 返回 `nil`。
 
-- **WHEN** 调用方指定 `block_id` 列表且其中只有部分地址存在已生效记录
-- **THEN** 结果 SHALL 只包含存在的已生效地址，缺失地址不产生错误
+#### Scenario: 查询仓库全量已生效状态并过滤暂存态
+- **WHEN** 仓库中存在正式生效记录（`import_from_spec_id == ""`）与导入暂存记录（`import_from_spec_id == "spec-001"`），调用 `GetRepositoryStates(kt, repositoryID, nil)`
+- **THEN** 仅返回 `import_from_spec_id == ""` 的记录字典，暂存记录不被返回；当暂存记录的 `import_from_spec_id` 清空为 `""` 后可被正常查出
 
-#### Scenario: 暂存记录转正后可立即读到
+#### Scenario: 按 blockIDs 列表定向过滤查询
+- **WHEN** 传入非空 `blockIDs` 切片调用 `GetRepositoryStates`
+- **THEN** 仅返回同时满足 `repository_id`、`import_from_spec_id == ""` 且 `block_id` 位于 `blockIDs` 中的状态记录
 
-- **WHEN** 某条记录的 `import_from_spec_id` 从非空被清空为 `""`
-- **THEN** 随后的已生效读取 SHALL 包含该记录
+#### Scenario: 仓库无已生效记录返回 nil
+- **WHEN** 目标仓库不存在任何 `import_from_spec_id == ""` 的状态记录
+- **THEN** `GetRepositoryStates` 返回 `(nil, nil)`
 
-### Requirement: 依赖输出只取当前槽位
+### Requirement: 批量获取上游依赖实例状态
+状态管理器 SHALL 提供 `GetDependencyStates(kt, repositoryID, depBlockIDs)` 方法，批量读取指定上游 `block_id` 列表对应已生效记录的 `Current.State`（忽略 `Deposed` 中的待销毁旧实例）并返回 `map[block_id]map[string]any`。
 
-系统在批量提取上游依赖输出时 SHALL 只返回每个地址上 `current` 中的实例属性。`deposed` SHALL 被忽略。任一请求地址不存在已生效记录，或其 `current` 为空时，系统 SHALL 返回错误且错误信息包含每一个这样的 `block_id`，同时 SHALL NOT 返回部分结果。请求地址列表为空时 SHALL 返回空映射且不视为错误。
+#### Scenario: 全部上游依赖存在且 Current 非空
+- **WHEN** `depBlockIDs` 中的每个 `block_id` 在目标仓库均有已生效记录且 `Current != nil`（即使其 `Deposed` 非空）
+- **THEN** 系统返回每个 `block_id` 对应的 `Current.State` 字典，不返回任何 `Deposed` 中的旧实例内容
 
-#### Scenario: 上游当前实例存在
+#### Scenario: 任一依赖缺失或 Current 为空时报错
+- **WHEN** `depBlockIDs` 中存在未落库、处于暂存态或 `Current == nil` 的 `block_id`
+- **THEN** 系统返回错误，且错误信息 MUST 明确包含缺失的 `block_id`
 
-- **WHEN** 请求的每个 `block_id` 都有已生效记录且 `current` 非空
-- **THEN** 结果 SHALL 为这些地址到其 `current` 实例属性的映射
+### Requirement: Apply 执行写回与先建后删替换流转
+状态管理器 SHALL 提供 `UpsertAppliedState(kt, req)` 方法，根据 `DeposedKey` 控制直接覆写 `current` 或将原 `current` 移入 `deposed[DeposedKey]` 后写入新 `current`，并在行级更新 `plugin_instance_id` 与 `last_flow_id`，扩展信息 `extra` 随对应 `StateObject` 独立保存。
 
-#### Scenario: 依赖缺失或当前槽位为空
+#### Scenario: 常规新增或原地覆盖 Current
+- **WHEN** `DeposedKey` 为空字符串且记录不存在时调用 `UpsertAppliedState`
+- **THEN** 系统新增一行状态记录，写入 `Current`、`PluginInstanceID`、`LastFlowID` 并将 `Deposed` 初始化为 `{}`
+- **WHEN** `DeposedKey` 为空字符串且记录已存在时调用 `UpsertAppliedState`
+- **THEN** 系统覆写该行 `Current` 并更新 `PluginInstanceID` 与 `LastFlowID`，保留既有 `Deposed` 内容不变
 
-- **WHEN** 请求包含一个不存在的地址和一个 `current` 为空的地址
-- **THEN** 系统 SHALL 返回错误，错误信息同时包含这两个 `block_id`，且不返回依赖映射
+#### Scenario: 先建后删替换将原 Current 移入 Deposed
+- **WHEN** `block_id` 已有生效实例 `ins-old`，以非空 `DeposedKey="k-1"` 与新实例 `ins-new` 调用 `UpsertAppliedState`
+- **THEN** 原 `Current`（`ins-old`）移入 `Deposed["k-1"]`，新实例 `ins-new` 写入 `Current`，并更新行级 `PluginInstanceID` 与 `LastFlowID`
 
-#### Scenario: 只存在待销毁旧实例
+### Requirement: Import 前缀剥离与半成品状态落盘
+状态管理器在 `UpsertAppliedState` 中 SHALL 自动处理 `import.` 地址前缀剥离，并支持将执行失败但已产生非空云上状态的半成品实例安全落盘。
 
-- **WHEN** 请求地址的已生效记录没有 `current`，但 `deposed` 中仍有旧实例
-- **THEN** 系统 SHALL 把该地址视为缺失并返回错误
+#### Scenario: Import 节点自动剥离前缀并按 resource 落库
+- **WHEN** 调用 `UpsertAppliedState` 时传入以 `"import."` 开头的 `BlockID`（如 `"import.tencentcloud_vpc.existing"`）
+- **THEN** 系统剥离 `"import."` 前缀，以目标地址 `"tencentcloud_vpc.existing"` 且 `Kind = "resource"` 写入 `iac_state`
 
-### Requirement: 普通写回覆盖当前槽位
+#### Scenario: 半成品失败状态写回
+- **WHEN** 上游节点执行失败但返回了非空 `StateObject`（`state != null`）并调用 `UpsertAppliedState`
+- **THEN** 系统按与常规成功写回一致的规则持久化该半成品状态，供后续重试或清理复用
 
-`DeposedKey` 为空的写回 SHALL 把给定实例写入 `current` 并更新 `last_flow_id`。记录不存在时 SHALL 新建，且 `deposed` 为 `{}`。记录已存在时 SHALL 保留原有 `deposed`。`kind` 只允许 `resource` 或 `data`；必填字段缺失或 `kind` 非法时 SHALL 返回 `InvalidParameter`（`2000001`）且不修改已有记录。
+### Requirement: 销毁与遗忘状态清理
+状态管理器 SHALL 提供 `RemoveDestroyedState(kt, req)` 方法，在资源销毁或数据源遗忘后按 `DeposedKey` 精确清理目标实例状态，并在 `current` 与 `deposed` 均为空时删除整行记录。
 
-#### Scenario: 首次写回新建记录
+#### Scenario: 按 DeposedKey 移除待销毁旧实例
+- **WHEN** 记录同时存在 `Current` 与 `Deposed["k-1"]`，以 `DeposedKey="k-1"` 调用 `RemoveDestroyedState`
+- **THEN** 系统仅移除 `Deposed["k-1"]`，`Current` 与其余 `Deposed` 条目保持不变，并更新 `LastFlowID`
 
-- **WHEN** 目标 `(repo_id, block_id)` 不存在，且以空 `DeposedKey`、`kind=resource` 写回实例 `ins-new`
-- **THEN** 系统 SHALL 新建记录，其 `current` 为 `ins-new`，`deposed` 为 `{}`，`last_flow_id` 为本次 Flow ID
+#### Scenario: 移除最后一个 Deposed 且 Current 为空时删除整行
+- **WHEN** 记录的 `Current == nil` 且 `Deposed` 仅含 `"k-1"`，以 `DeposedKey="k-1"` 调用 `RemoveDestroyedState`
+- **THEN** 系统彻底删除该行 `iac_state` 记录
 
-#### Scenario: 再次写回只替换当前实例
+#### Scenario: 销毁当前实例且 Deposed 为空时删除整行
+- **WHEN** 记录的 `Deposed` 为空字典 `{}`，以空 `DeposedKey` 调用 `RemoveDestroyedState`
+- **THEN** 系统彻底删除该行 `iac_state` 记录
 
-- **WHEN** 记录已有 `current` 和非空 `deposed`，且以空 `DeposedKey` 写回新实例
-- **THEN** `current` SHALL 变为新实例，原 `deposed` SHALL 保持不变
+#### Scenario: 销毁当前实例但仍有残留 Deposed 时保留行记录
+- **WHEN** 记录的 `Deposed` 非空，以空 `DeposedKey` 调用 `RemoveDestroyedState`
+- **THEN** 系统仅将该行 `Current` 置为 `NULL` 并更新 `LastFlowID`，保留 `Deposed` 中的残留待销毁旧实例
 
-#### Scenario: 非法 kind 被拒绝
+### Requirement: 状态管理器参数校验
+状态管理器在执行读写操作前 MUST 校验入参合法性，拒绝空关键标识或非法枚举值。
 
-- **WHEN** 写回请求的 `kind` 不是 `resource` 或 `data`
-- **THEN** 系统 SHALL 返回 `InvalidParameter`，且不新增或修改记录
-
-### Requirement: 先建后删把旧实例移入待销毁槽位
-
-`DeposedKey` 非空的写回 SHALL 将新实例写入 `current`，并在写回前把原 `current` 放进 `deposed[DeposedKey]`。原 `current` 为空时 SHALL NOT 写入空的待销毁条目。同一次写回对并发的已生效读取 SHALL 只呈现写回前或写回后的完整记录，不得呈现槽位移动到一半的状态。
-
-#### Scenario: 新旧实例同时保留
-
-- **WHEN** `block_id="tencentcloud_instance.web"` 的 `current` 为 `ins-old`，并以 `DeposedKey="k-1"` 写回 `ins-new`
-- **THEN** 写回后 `current` SHALL 为 `ins-new`，且 `deposed["k-1"]` SHALL 为 `ins-old`
-
-#### Scenario: 当前槽位为空时不制造空待销毁项
-
-- **WHEN** 记录的 `current` 为空，且以非空 `DeposedKey` 写回新实例
-- **THEN** `current` SHALL 为新实例，且 `deposed` SHALL NOT 新增该 key 的空对象
-
-### Requirement: import 地址去掉前缀后按资源保存
-
-写回地址以 `import.` 开头时，系统 SHALL 去掉这一次前缀，并把 `kind` 保存为 `resource`。后续移除 import 配置 SHALL NOT 因为前缀本身再产生一条独立状态记录。
-
-#### Scenario: import 块写入目标资源地址
-
-- **WHEN** 写回地址为 `import.tencentcloud_vpc.existing` 且请求 `kind` 不是 `resource`
-- **THEN** 保存后的 `block_id` SHALL 为 `tencentcloud_vpc.existing`，`kind` SHALL 为 `resource`
-
-#### Scenario: 半成品实例仍被保存
-
-- **WHEN** 调用方在执行失败后仍然提交非空实例属性
-- **THEN** 系统 SHALL 按同样的槽位规则保存该实例，不得因失败而丢弃非空属性
-
-### Requirement: 销毁当前实例或待销毁旧实例
-
-空 `DeposedKey` 的销毁：`deposed` 为 `{}` 时 SHALL 删除整行；`deposed` 非空时 SHALL 只把 `current` 置空并保留 `deposed`。非空 `DeposedKey` 的销毁 SHALL 只删除对应 key 并保留 `current`；若删除后 `current` 为空且 `deposed` 为 `{}`，SHALL 删除整行。目标记录或指定 key 已不存在时 SHALL 视为成功且不改动其他记录。
-
-#### Scenario: 先建后删完成后只摘除旧实例
-
-- **WHEN** `current` 为 `ins-new` 且 `deposed["k-1"]` 为 `ins-old`，随后以 `DeposedKey="k-1"` 销毁
-- **THEN** `deposed` SHALL 为 `{}`，`current` SHALL 仍为 `ins-new`
-
-#### Scenario: 没有待销毁实例时删除整行
-
-- **WHEN** 记录的 `deposed` 为 `{}`，且以空 `DeposedKey` 销毁
-- **THEN** 该 `(repo_id, block_id)` SHALL 不再存在
-
-#### Scenario: 仍有旧实例时只清空当前槽位
-
-- **WHEN** `deposed` 非空，且以空 `DeposedKey` 销毁
-- **THEN** `current` SHALL 为空，`deposed` SHALL 保持不变，记录 SHALL 仍然存在
-
-### Requirement: 新建记录保存业务归属且之后不可改
-
-新建状态记录时 SHALL 保存调用方提供的 `bk_biz_id`（大于 0）以及调用上下文中的 `tenant_id`。已有记录的 `bk_biz_id` 与 `tenant_id` SHALL NOT 被后续写回或销毁修改。请求中的业务或租户与已有记录不一致时 SHALL 拒绝本次写操作并保持原记录不变。
-
-#### Scenario: 新建时写入业务编号
-
-- **WHEN** 以 `bk_biz_id=213` 首次写回一条状态
-- **THEN** 保存的记录 SHALL 带有 `bk_biz_id=213` 和调用上下文中的 `tenant_id`
-
-#### Scenario: 后续写回不能改归属
-
-- **WHEN** 已有记录属于业务 `213`，而写回请求携带 `bk_biz_id=214`
-- **THEN** 系统 SHALL 拒绝该请求，记录的 `bk_biz_id` SHALL 仍为 `213`
+#### Scenario: 缺少必填参数或非法枚举被拦截
+- **WHEN** `repositoryID`、`BlockID`、`PluginInstanceID`、`FlowID` 或 `Object` 为空，或 `Kind` 非 `resource`/`data`
+- **THEN** 系统返回 `InvalidParameter`（`2000001`）错误，不发起下游数据库写操作
