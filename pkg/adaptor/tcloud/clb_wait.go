@@ -115,7 +115,6 @@ func (h *clbVisibleWaitHandler) Poll(client TCloud, kt *kit.Kit, cloudIDs []*str
 		visibleMap[cvt.PtrToVal(cloudID)] = false
 	}
 	collected := make([]typelb.TCloudClb, 0, len(cloudIDs))
-	seen := make(map[string]struct{}, len(cloudIDs))
 
 	for _, batch := range slice.Split(cvt.PtrToSlice(cloudIDs), constant.TCLBDescribeMax) {
 		opt := &typelb.TCloudListOption{Region: h.region, CloudIDs: batch}
@@ -127,13 +126,10 @@ func (h *clbVisibleWaitHandler) Poll(client TCloud, kt *kit.Kit, cloudIDs []*str
 		}
 		for _, lb := range lbs {
 			cloudID := lb.GetCloudID()
-			if _, ok := visibleMap[cloudID]; !ok {
+			visible, ok := visibleMap[cloudID]
+			if !ok || visible {
 				continue
 			}
-			if _, ok := seen[cloudID]; ok {
-				continue
-			}
-			seen[cloudID] = struct{}{}
 			visibleMap[cloudID] = true
 			collected = append(collected, lb)
 		}
