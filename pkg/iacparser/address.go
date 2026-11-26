@@ -274,3 +274,77 @@ func extractPluginFromTypeName(typeName string) (string, error) {
 	}
 	return typeName[:idx], nil
 }
+
+// ParsedAddress 是地址解析后返回给调用方的结果。
+//
+// 举例：输入 "module.net.tencentcloud_subnet.sub[0].tags[0].key"
+//   - BlockID:   "module.net.tencentcloud_subnet.sub[0]"
+//   - Kind:      enumor.BlockKindResource
+//   - AttrSteps: ["tags", "0", "key"]
+type ParsedAddress struct {
+	// BlockID 完整的节点 ID（含子模块前缀，不含后面的属性路径）
+	BlockID string
+	// Kind 节点类型（resource / data / import）
+	Kind enumor.BlockKind
+	// AttrSteps 节点后面的属性路径，方括号下标会拆成单独元素（如 images[0].id -> ["images", "0", "id"]）
+	AttrSteps []string
+}
+
+// ParseAddress 解析点分地址字符串，返回节点 ID、类型和属性路径。
+func ParseAddress(addr string) (*ParsedAddress, error) {
+	segs, err := parseAddressString(addr)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := consumePairwiseAddress(segs)
+	if err != nil {
+		return nil, err
+	}
+	return toExportedParsedAddress(parsed), nil
+}
+
+// StripImportSegment 去掉 import 节点地址里的 "import." 段，得到目标资源的 BlockID。
+// 不是 import 地址时原样返回，第二个返回值为 false。
+// 比如 "module.net.import.tencentcloud_vpc.existing" -> ("module.net.tencentcloud_vpc.existing", true)。
+func StripImportSegment(blockID string) (string, bool) {
+	segs, err := parseAddressString(blockID)
+	if err != nil {
+		return blockID, false
+	}
+	parsed, err := consumePairwiseAddress(segs)
+	if err != nil || parsed.Kind != enumor.BlockKindImport || len(parsed.NodeSegments) != 3 {
+		return blockID, false
+	}
+	stripped := make([]addrSegment, 0, len(parsed.ModuleHopSegments)+2)
+	stripped = append(stripped, parsed.ModuleHopSegments...)
+	stripped = append(stripped, parsed.NodeSegments[1], parsed.NodeSegments[2])
+	return formatSegments(stripped), true
+}
+
+// toExportedParsedAddress 把内部 parsedAddress 转成 ParsedAddress。
+func toExportedParsedAddress(parsed *parsedAddress) *ParsedAddress {
+	return &ParsedAddress{
+		BlockID:   parsed.BlockID,
+		Kind:      parsed.Kind,
+		AttrSteps: flattenAddrAttrSteps(parsed.AttrSegments),
+	}
+}
+
+// flattenAddrAttrSteps 把带下标的属性段拆成字符串切片，比如 [images[0], id] -> ["images", "0", "id"]。
+func flattenAddrAttrSteps(segs []addrSegment) []string {
+	if len(segs) == 0 {
+		return nil
+	}
+	steps := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		steps = append(steps, seg.Name)
+		for _, idx := range seg.Indices {
+			if idx.IsInt {
+				steps = append(steps, strconv.Itoa(idx.IntVal))
+				continue
+			}
+			steps = append(steps, idx.StrVal)
+		}
+	}
+	return steps
+}
