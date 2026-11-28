@@ -26,7 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"hcm/cmd/hc-service/logics/iac-plugin/store"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/pkg/api/core"
 	coreplugin "hcm/pkg/api/core/plugin"
@@ -56,7 +55,7 @@ func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
 // PluginRegistry manages process pools for all enabled local Terraform plugins on this replica.
 type PluginRegistry struct {
 	dataCli *dsset.Client
-	entries map[string]discovery.Entry
+	entries map[string]discovery.PluginEntry
 	opts    PluginRegistryOptions
 
 	ctx    context.Context
@@ -69,7 +68,7 @@ type PluginRegistry struct {
 }
 
 // NewPluginRegistry validates pool options and creates a PluginRegistry.
-func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.Entry,
+func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.PluginEntry,
 	opts PluginRegistryOptions) (*PluginRegistry, error) {
 
 	if dataCli == nil {
@@ -180,7 +179,7 @@ func (r *PluginRegistry) syncOnce() {
 		tools.RuleEqual("protocol", enumor.IaCPluginProtocolTFProvider),
 		tools.RuleIn("plugin_name", names),
 	)
-	records, err := store.List(kt, r.dataCli, expr)
+	records, err := r.dataCli.Global.IaCPlugin.ListAll(kt, expr, nil)
 	if err != nil {
 		logs.Warnf("list tf plugins failed, skip pool sync this round, err: %v, rid: %s", err, kt.Rid)
 		return

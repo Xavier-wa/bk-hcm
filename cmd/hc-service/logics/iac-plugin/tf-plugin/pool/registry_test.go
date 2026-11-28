@@ -96,7 +96,7 @@ func TestEnabledPlugins(t *testing.T) {
 func newTestPluginRegistry(t *testing.T) *PluginRegistry {
 	t.Helper()
 
-	entries := map[string]discovery.Entry{
+	entries := map[string]discovery.PluginEntry{
 		"tcloud": {PluginName: "tcloud", PluginVersion: "1.0.0", ExecPath: "/bin/fake"},
 	}
 	r, err := NewPluginRegistry(&dsset.Client{}, entries, PluginRegistryOptions{

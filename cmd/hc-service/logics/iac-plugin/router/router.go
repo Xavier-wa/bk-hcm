@@ -21,7 +21,6 @@ package router
 
 import (
 	httpplugin "hcm/cmd/hc-service/logics/iac-plugin/http-plugin"
-	"hcm/cmd/hc-service/logics/iac-plugin/store"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/adaptor"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
@@ -46,12 +45,12 @@ type Service struct {
 	httpPlugin   *httpplugin.Service
 	poolRegistry *pool.PluginRegistry
 	// plugins 启动时扫描到的本副本 tf 插件（以插件名为 key），之后只读。
-	plugins map[string]discovery.Entry
+	plugins map[string]discovery.PluginEntry
 }
 
 // New 创建北向协议路由器实例。
 func New(dataCli *dataservice.Client, schemaMgr *pluginschema.SchemaManager, httpPlugin *httpplugin.Service,
-	poolRegistry *pool.PluginRegistry, plugins map[string]discovery.Entry) *Service {
+	poolRegistry *pool.PluginRegistry, plugins map[string]discovery.PluginEntry) *Service {
 
 	return &Service{
 		dataCli:      dataCli,
@@ -135,7 +134,7 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 //     防止滚动升级新旧副本并存期间用新版本 Schema 操作旧版本二进制；
 //   - 若为三方 http 插件，选取最高版本记录。
 func (s *Service) getTargetPlugin(kt *kit.Kit, pluginName string) (*coreplugin.IaCPlugin, error) {
-	records, err := store.List(kt, s.dataCli, tools.EqualExpression("plugin_name", pluginName))
+	records, err := s.dataCli.Global.IaCPlugin.ListAll(kt, tools.EqualExpression("plugin_name", pluginName), nil)
 	if err != nil {
 		logs.Errorf("list iac plugin %s failed, err: %v, rid: %s", pluginName, err, kt.Rid)
 		return nil, err

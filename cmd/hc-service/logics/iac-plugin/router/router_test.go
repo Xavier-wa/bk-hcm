@@ -695,12 +695,12 @@ func setupTFProviderRouterFixture(t testing.TB) (*mockDataStore, *Service, *pool
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
 	selfExec, err := os.Executable()
 	require.NoError(t, err)
-	entry := discovery.Entry{
+	entry := discovery.PluginEntry{
 		PluginName:    "tencentcloud",
 		PluginVersion: "1.81.5",
 		ExecPath:      selfExec,
 	}
-	plugins := map[string]discovery.Entry{"tencentcloud": entry}
+	plugins := map[string]discovery.PluginEntry{"tencentcloud": entry}
 	reg, err := pool.NewPluginRegistry(dataCli, plugins, pool.PluginRegistryOptions{
 		Pool: pool.PoolConfig{
 			MaxProcesses:        2,
@@ -898,7 +898,7 @@ func TestRouter_TFProviderPoolBusyFastFailAndRecovery(t *testing.T) {
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
 	selfExec, err := os.Executable()
 	require.NoError(t, err)
-	plugins := map[string]discovery.Entry{
+	plugins := map[string]discovery.PluginEntry{
 		"tencentcloud": {PluginName: "tencentcloud", PluginVersion: "1.81.5", ExecPath: selfExec},
 	}
 	reg, err := pool.NewPluginRegistry(dataCli, plugins, pool.PluginRegistryOptions{
