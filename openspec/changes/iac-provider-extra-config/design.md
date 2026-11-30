@@ -83,10 +83,11 @@ flowchart TB
 ### 阶段 2：HCL 解析调整（`pkg/iacparser` 阶段一 `Parse`）
 
 #### Decision 2.1：`provider` 块剥离元参数后复用块体拆解，拆分 `ProviderPendingExprs` 而不混入 `PendingExprs`
-- **选择**：不新增 `kind = "provider"` 独立图节点。内部将 `moduleEvalCtx.providers` 的值类型由 `string` 升级为 `*resolvedProvider{pluginInstanceID, providerConfig, providerPendingExprs, providerDeps}`。解析 `provider` 块时：
+- **选择**：不新增 `kind = "provider"` 独立图节点。内部将 `provider` 拆解结果表示为 `*resolvedProvider{pluginInstanceID, providerConfig, providerPendingExprs, providerDependencies}`。解析 `provider` 块时：
+  - 拦截非法的 `lifecycle` 子块并在阶段一直接返回错误；
   - 剥离 `alias` 与 `plugin_instance_id`（必须静态求值为字符串，且 `plugin_instance_id` 非空）；
-  - 其余属性与嵌套块复用 `decomposeBodyAttributes` / `decomposeNestedBlocks` 的拆解能力（不应用 resource 的 `metaArgNames`/`lifecycle` 特殊处理），得到 `providerConfig`、`providerPendingExprs` 与 `providerDeps`；
-  - 绑定到每个 `resource`、`data`、`import` 节点时，深拷贝写入 `Block.ProviderConfig`（空则 `nil`）、克隆写入 `Block.ProviderPendingExprs`（空则 `nil`），并将 `providerDeps` 并入 `Block.DependsOn`；
+  - 其余属性与嵌套块复用参数化 `skipTopAttrs` 的 `decomposeBodyAttributes` 与 `decomposeNestedBlocks`，得到 `providerConfig`、`providerPendingExprs` 与 `providerDependencies`；
+  - 绑定到每个 `resource`、`data`、`import` 节点时，深拷贝写入 `Block.ProviderConfig`（空则 `nil`）、克隆写入 `Block.ProviderPendingExprs`（空则 `nil`），并将 `providerDependencies` 并入 `Block.DependsOn`；
   - `ParseResult` 只输出 `Blocks`，不定义 `ProviderBinding`，也不收集 `Providers`。
 - **理由**：拆出独立 `ProviderPendingExprs` 避免与资源自身同名字段（如 `region`、`domain`）冲突，且 Plan 阶段两者对 Unknown 的策略截然相反（资源允许占位跳过，provider 严禁 Unknown）。
 
@@ -94,8 +95,8 @@ flowchart TB
 - **选择**：当前 `expandModule` 在 `expandModuleNodeInstances` 与 `expandChildModules` 之前一次性解析 `provider`，会导致 `provider` 无法引用同模块 `data`/`resource`/`import` 或同级子模块 `output`。采用与包内既有 `getOrEvalLocal` / `getOrExpandNodeInstances` 一致的懒加载模式，分两步递进落地：
   1. **第一步（拆解主干与节点绑定）**：将 `expandModuleNodeInstances` 移至 `provider` 解析之前（节点 `count`/`for_each` 展开不依赖 `ctx.providers`），解析 `provider` 块产出 `*resolvedProvider` 并通过 `buildChildModuleProviders` 跨模块透传，绑定到 `resource`、`data`、`import` 节点，阶段一末尾 `validateAndSortBlocks` 自动捕获 `provider` 引用绑定自身资源形成的自环；
   2. **第二步（`providerDef` + 子模块双懒加载）**：
-     - 引入 `providerDef{ownerCtx, rawBlk, pluginInstanceID, alias, resolved, visiting}` 与 `getOrResolveProvider(def)`：前置 `preparseModuleProviders` 仅静态校验 `(plugin, alias, plugin_instance_id)` 并构造未拆解的 `*providerDef` 随父子模块透传；仅当节点实际绑定该 `provider`（`resolveNorthboundTriplet`）或模块末尾 `resolveOwnProviders` 兜底校验时，才回到声明它的 `def.ownerCtx` 按需拆解并缓存（未实际使用的默认继承 `provider` 不触发拆解，消除无 `alias` 默认继承假环）；
-     - 引入 `getOrExpandChildModule(modName, ctx)`（配合 `childBlocks` 缓存、`visitingModules` 防环与 `withoutInstanceVar` 隔离实例变量）替代静态 `sortModuleCallsTopologically`：当 `expr_eval.go` 的 `resolveModuleOutputRef` 读取 `ctx.childOutputs[modKey]` 未命中时当场触发目标子模块懒展开，天然覆盖 `module` 入参直连、经 `local` 中转、经 `provider` 中转及多层孙子模块引用的全部场景。
+     - 引入 `providerDef{ownerCtx, rawBlk, pluginInstanceID, alias, resolved, visiting}` 与 `getOrResolveProvider(def)`：前置 `preparseModuleProviders` 仅静态校验 `(plugin, alias, plugin_instance_id)` 并构造未拆解的 `*providerDef` 随父子模块透传；节点实际绑定该 `provider`（`resolveNorthboundTriplet`）或模块自身阶段 `resolveOwnProviders`（通过 `def.ownerCtx == ctx` 仅解析本模块声明项）时，回到 `def.ownerCtx` 按需拆解并缓存（未实际使用的默认继承 `provider` 不触发拆解，消除无 `alias` 默认继承假环）；
+     - 引入 `getOrExpandChildModule(modName, ctx)`（配合 `childBlocks` 缓存、`visitingModules` 防环与 `withoutInstanceVar` 隔离实例变量）替代静态 `sortModuleCallsTopologically`：在 `expr_eval.go` 的 `resolveModuleOutputRef` 中先通过 `visitingModules` 拦截多实例子模块自引用环路，当读取 `ctx.childOutputs[modKey]` 未命中时当场触发目标子模块懒展开，天然覆盖 `module` 入参直连、经 `local` 中转、经 `provider` 中转及多层孙子模块引用的全部场景。
 - **理由**：避免提前静态扫描 AST 猜测子模块插件前缀带来的脆弱性与假循环依赖，代码结构与既有 `locals` / `nodeInstances` 懒加载完全同构，且第一步核心拆解逻辑在第二步零返工复用。
 - **替代方案**：在 `sortModuleCallsTopologically` 中静态扫描 `provider` 与子模块前缀补拓扑边——当资源显式指定 `provider = <custom>` 时前缀推断失真，且需额外手写嵌套块与 `local` 递归扫描器，已弃用。
 

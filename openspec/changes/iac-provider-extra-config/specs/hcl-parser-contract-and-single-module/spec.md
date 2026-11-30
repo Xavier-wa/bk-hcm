@@ -20,7 +20,7 @@
 ### Requirement: Stage 1 Top-Level Block Classification, Bridge Block Digestion, and Northbound Triplet Extraction
 阶段一 `Parse` SHALL 使用 `github.com/hashicorp/hcl/v2/hclsyntax` 解析各模块下的 `.tf` 文件字节流（同模块存在多个 `.tf` 文件时按文件名升序合并解析，并拦截顶层游离属性与不支持的顶层块类型），识别 8 类顶层块：
 - 将 `variable`、`locals`、`provider`、`module`、`output` 5 类桥梁块在阶段一内部穿透消化，MUST NOT 新增 `kind = "provider"` 独立图节点或将桥梁块输出到 `ParseResult.Blocks` 中；
-- 解析 `provider "<plugin>" { ... }` 块时，剥离 `alias`（可选静态字符串）与 `plugin_instance_id`（必填非空静态字符串）两个平台元参数，对其余顶层属性及嵌套子块复用块体拆解逻辑：
+- 解析 `provider "<plugin>" { ... }` 块时，MUST 拦截非法的 `lifecycle` 子块并返回错误；剥离 `alias`（可选静态字符串）与 `plugin_instance_id`（必填非空静态字符串）两个平台元参数后，对其余顶层属性及嵌套子块复用块体拆解逻辑：
   - 静态可求值部分（常量、`var`、`local`、内置函数）写入 `provider_config`（嵌套块或内联对象中的未决叶子以 `nil` 占位）；
   - 引用上游可调度节点的动态表达式（穿透 `var`/`local`/`module.output`）写入 `provider_pending_exprs`（支持点号路径如 `assume_role.0.role_arn`），不与资源自身的 `pending_exprs` 合并；
   - 收集 `provider` 块引用的全部源头上游 `block_id` 记为 `provider_deps`，并入绑定该 `provider` 的 `Block.DependsOn`；MUST NOT 为 `.tfstate` 导入另建 `ProviderBinding` 或写入 `ParseResult.Providers`；
@@ -51,3 +51,8 @@
 - **GIVEN** 资源 `type_name` 不包含下划线 `_`，或资源对应的 `plugin` 在当前模块未能匹配到任何 `provider` 的 `plugin_instance_id`
 - **WHEN** 调用 `Parse(req)`
 - **THEN** `Parse(req)` 返回非 `nil` 错误，提示 `type_name` 格式非法或缺失对应的 `provider` 配置
+
+#### Scenario: Reject lifecycle block inside provider
+- **GIVEN** 模块内的 `provider` 块包含 `lifecycle { ... }` 子块
+- **WHEN** 调用 `Parse(req)`
+- **THEN** `Parse(req)` 在阶段一直接返回非 `nil` 错误，提示 `provider` 中不允许包含 `lifecycle` 块

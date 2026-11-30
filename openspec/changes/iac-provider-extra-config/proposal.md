@@ -10,13 +10,13 @@
 
 ### 阶段 1：北向协议与 `hc-service` 合并校验（Resource Layer）
 - 在 `pkg/api/hc-service/iac-plugin/northbound.go` 的公共请求体 `CommonInstanceReq` 中新增可选字段 `ProviderConfig map[string]any`（JSON Key `provider_config,omitempty`），自动生效于全部 9 个实例级 POST 北向接口（`execute`、`plan`、`result`、`stop`、`validate`、`import`、`refresh`、`read_data`、`list`）；`health` 与 `schema` 保持不变。
-- `pkg/client/hc-service/iac-plugin` Client SDK 同步透传 `provider_config` 并补充序列化/反序列化单元测试。
-- 在 `cmd/hc-service/logics/plugin/instance/properties.go` 新增配置合并与校验能力：当 `provider_config` 非空时，按顶层 Key 整值覆盖插件实例原属性（不做白名单与敏感字段拦截；嵌套块/数组整块替换；显式 `null` 移除该字段），并复用 `splitAndValidateProperties` 按插件活跃 Schema 的 `provider` Block 校验字段名、类型、嵌套块与必填项，校验失败返回 `errf.InvalidParameter`。
+- `pkg/client/hc-service/iac-plugin` Client SDK 因直接序列化内嵌 `CommonInstanceReq` 的请求结构体自动透传 `provider_config`，无需额外改动。
+- 在 `cmd/hc-service/logics/plugin/instance/properties.go` 新增配置合并与校验能力：当 `provider_config` 非空时，按顶层 Key 整值覆盖插件实例原属性（不做白名单与敏感字段拦截；嵌套块/数组整块替换；显式 `null` 移除该字段），并复用 `splitAndValidateProperties` 按插件活跃 Schema 的 `provider` Block 校验字段名、类型、嵌套块与必填项，校验失败返回 `errf.InvalidParameter`（Router 层遇服务端 Schema Block 缺失返回 `errf.Aborted`），并在 `instance_test.go` 与 `router_test.go` 补充单元测试。
 - 在 `cmd/hc-service/logics/iac-plugin/router/router.go` 的 `resolveWithConfigType` 中接入上述合并校验，合并结果作为 `RouteContext.Properties` 向下游 `tf_provider` 进程池（已按 `instanceID + configHash` 天然隔离）与三方 `http` 插件加密通道传递；全程禁止在日志与错误信息中打印 `provider_config` 或合并后 `Properties` 明文。
 
 ### 阶段 2：HCL 解析调整（公共库 `pkg/iacparser` 阶段一 `Parse`）
 - `Block` 结构体新增 `ProviderConfig map[string]any`（`provider_config,omitempty`）与 `ProviderPendingExprs map[string]string`（`provider_pending_exprs,omitempty`）。`ParseResult` 只保留 `Blocks`，不新增 `Providers`，也不定义 `ProviderBinding`。
-- 阶段一 `Parse` 不新增 `kind = "provider"` 独立图节点：对 `provider` 块剥离 `alias` 与 `plugin_instance_id` 两个平台元参数后，复用块体拆解逻辑将剩余静态属性与嵌套块写入 `provider_config`、动态上游引用写入 `provider_pending_exprs`、源头依赖并入所有绑定该 `provider` 的 `Block.DependsOn`，并随 `module.providers` 与默认继承跨模块透传，环检测同步拦截 `provider` 引用绑定自身资源形成的环。
+- 阶段一 `Parse` 不新增 `kind = "provider"` 独立图节点：拦截 `provider` 内非法的 `lifecycle` 块，剥离 `alias` 与 `plugin_instance_id` 两个平台元参数后，复用块体拆解逻辑将剩余静态属性与嵌套块写入 `provider_config`、动态上游引用写入 `provider_pending_exprs`、源头依赖并入所有绑定该 `provider` 的 `Block.DependsOn`；通过 `providerDef` 按需懒拆解与子模块按需懒展开支持跨模块透传及引用同级子模块 `output`（未消费的默认继承 `provider` 不产生假环），并拦截各类直接/间接依赖环。
 - **外部依赖（TODO，不由本次变更实现）**：阶段二 `EvalBlock` 无需新增 `DependencyUnknownPaths` 入参（`DependencyStates` 中由上游直接标记 `unknown`）；`EvalBlock` 内部识别 `DependencyStates` 中的 `unknown` 标记并升级返回 `(*EvalResult{Config, UnknownPaths}, error)` 的改造由独立负责方完成，本次变更在阶段 2 不改动 `EvalBlock`，在阶段 3 `task-server` 中仅按该契约调用并消费其结果。
 
 ### 阶段 3：`task-server` 执行调整与 State 衔接（Service Layer + 公共库 `pkg/iacstate`）
@@ -42,5 +42,5 @@
 
 - **跨层受影响范围标注**：
   - **Resource Layer（`hc-service`）**：阶段 1 改动 `pkg/api/hc-service/iac-plugin/northbound.go`、`pkg/client/hc-service/iac-plugin`、`cmd/hc-service/logics/plugin/instance/properties.go`、`cmd/hc-service/logics/iac-plugin/router/router.go` 及对应单测；数据库 `iac_plugin_instance` 表结构不变；`tf_provider` 进程池 `newBinding` 已按 `instanceID + configHash` 隔离，无需改造。
-  - **公共库（`pkg/iacparser`）**：阶段 2 仅改动阶段一 `Parse` 相关文件（`types.go`、`parser.go`、`expander.go`、`block_decomposer.go` 及对应单测），**无 Breaking Change**；`EvalBlock` 识别 `DependencyStates` 中 `unknown` 标记并输出 `*EvalResult` 为外部 TODO 依赖。
+  - **公共库（`pkg/iacparser`）**：阶段 2 仅改动阶段一 `Parse` 相关文件（`types.go`、`expander.go`、`block_decomposer.go`、`expr_eval.go` 及对应单测），**无 Breaking Change**；`EvalBlock` 识别 `DependencyStates` 中 `unknown` 标记并输出 `*EvalResult` 为外部 TODO 依赖。
   - **Service Layer & State 公共库（`pkg/iacstate`、`cmd/iac-server`、`cmd/task-server`）**：阶段 3 依赖 `iac_state`、IaC Plan/Apply 调度基础代码及外部 `EvalBlock` 改造就绪后实施；不修改 MySQL 表结构，不新增第三方依赖。
