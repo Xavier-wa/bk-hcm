@@ -22,9 +22,32 @@ package actioniac
 import (
 	"fmt"
 
+	taskserver "hcm/pkg/api/task-server"
+	"hcm/pkg/iacparser"
+	"hcm/pkg/kit"
 	cvt "hcm/pkg/tools/converter"
 	toolsjson "hcm/pkg/tools/json"
 )
+
+// evalPendingExprsFromState 从状态库读取上游真实输出，一次性全量求值待决表达式，任一报错即中断。
+func (a ActionIaCApplyNode) evalPendingExprsFromState(kt *kit.Kit, param *taskserver.ApplyNodeTaskParam,
+	config map[string]any, pendingExprs map[string]string) (map[string]any, error) {
+
+	if len(pendingExprs) == 0 {
+		return config, nil
+	}
+	depStates, err := a.stateMgr.GetDependencyStates(kt, param.RepositoryID, param.Block.DependsOn)
+	if err != nil {
+		return nil, fmt.Errorf("load dependency states failed: %w", err)
+	}
+	// TODO: 待 iacparser.EvalBlock 返回 *EvalResult{Config, UnknownPaths} 后，
+	// Apply 阶段若 len(evalRes.UnknownPaths) > 0 说明上游状态或求值异常，应直接返回错误中断执行。
+	return iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
+		Config:           config,
+		PendingExprs:     pendingExprs,
+		DependencyStates: depStates,
+	})
+}
 
 // deepEqualJSON 按规范化 JSON 字符串（按键排序）比对两个值，避免 int/float64 反序列化类型差异导致误判。
 func deepEqualJSON(a, b any) bool {

@@ -95,6 +95,11 @@ func (a ActionIaCPlanNode) Run(execKit run.ExecuteKit, rawParams any) (any, erro
 	if err != nil {
 		return nil, failPlanNode(kt, param, err, nil)
 	}
+	evalProviderConfig, err := evalPlanProviderConfig(param.Block, upstreamMap)
+	if err != nil {
+		return nil, failPlanNode(kt, param, err, nil)
+	}
+	param.Block.ProviderConfig = evalProviderConfig
 	evalConfig := trialEvalPlanPendingExprs(kt, param.Block.Config, param.Block.PendingExprs, upstreamMap)
 	res, err := dispatchPlanNorthbound(kt, param, evalConfig, upstreamMap)
 	if err != nil {
@@ -114,10 +119,25 @@ func (a ActionIaCPlanNode) Run(execKit run.ExecuteKit, rawParams any) (any, erro
 func loadPlanUpstreamIfNeeded(kt *kit.Kit, flowID string, param *taskserver.PlanNodeTaskParam) (
 	map[string]*UpstreamPlanInfo, error) {
 
-	if len(param.DependOn) == 0 || (len(param.Block.PendingExprs) == 0 && !hasPlanReplaceTriggeredBy(param)) {
+	if len(param.DependOn) == 0 || (len(param.Block.PendingExprs) == 0 && 
+		len(param.Block.ProviderPendingExprs) == 0 && !hasPlanReplaceTriggeredBy(param)) {
 		return map[string]*UpstreamPlanInfo{}, nil
 	}
 	return loadUpstreamPlans(kt, flowID, param.DependOn)
+}
+
+// evalPlanProviderConfig 在 Plan 阶段求值动态 provider 配置；求值失败时直接阻断 Plan，不发起北向调用。
+func evalPlanProviderConfig(block *iacparser.Block, upstreamMap map[string]*UpstreamPlanInfo) (map[string]any, error) {
+	if len(block.ProviderPendingExprs) == 0 {
+		return block.ProviderConfig, nil
+	}
+	// TODO: 待 iacparser.EvalBlock 支持识别 DependencyStates 中的 unknown 标记并返回 *EvalResult{Config, UnknownPaths} 后，
+	// 若 len(evalRes.UnknownPaths) > 0 则返回错误阻断 Plan，并提示拆分为两段任务先后执行。
+	return iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
+		Config:           block.ProviderConfig,
+		PendingExprs:     block.ProviderPendingExprs,
+		DependencyStates: buildPlanDepStates(upstreamMap),
+	})
 }
 
 func hasPlanReplaceTriggeredBy(param *taskserver.PlanNodeTaskParam) bool {
@@ -318,6 +338,7 @@ func blockCommonInstanceReq(block *iacparser.Block) proto.CommonInstanceReq {
 		Plugin:           block.Plugin,
 		PluginInstanceID: block.PluginInstanceID,
 		TypeName:         block.TypeName,
+		ProviderConfig:   block.ProviderConfig,
 	}
 }
 

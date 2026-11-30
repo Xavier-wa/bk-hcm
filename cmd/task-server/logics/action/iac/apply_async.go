@@ -70,6 +70,19 @@ func (a ActionIaCApplyNode) handleAsyncRunning(kt *kit.Kit, flowID string,
 	}, nil
 }
 
+// evalAsyncProviderConfig 在异步重入或取消时按需重算动态 ProviderConfig（无动态表达式时直接短路返回，不查库）。
+func (a ActionIaCApplyNode) evalAsyncProviderConfig(kt *kit.Kit, param *taskserver.ApplyNodeTaskParam) error {
+	if param == nil || param.Op != enumor.ApplyOpApply || param.Block == nil {
+		return nil
+	}
+	provCfg, err := a.evalPendingExprsFromState(kt, param, param.Block.ProviderConfig, param.Block.ProviderPendingExprs)
+	if err != nil {
+		return err
+	}
+	param.Block.ProviderConfig = provCfg
+	return nil
+}
+
 // persistAsyncRunningState 异步执行中带回 State 时先落库。
 // 销毁 deposed 旧对象时跳过，避免把旧对象状态写进 current 覆盖新对象。
 func (a ActionIaCApplyNode) persistAsyncRunningState(kt *kit.Kit, flowID string,
@@ -92,6 +105,10 @@ func (a ActionIaCApplyNode) persistAsyncRunningState(kt *kit.Kit, flowID string,
 func (a ActionIaCApplyNode) resumeAsyncApply(kt *kit.Kit, flowID string,
 	param *taskserver.ApplyNodeTaskParam, ckpt *taskserver.ApplyTaskResult) (any, error) {
 
+	// 异步重入或重启恢复时，重新求值 ProviderConfig。
+	if err := a.evalAsyncProviderConfig(kt, param); err != nil {
+		return &taskserver.ApplyTaskResult{}, failApplyNode(kt, param, err, nil)
+	}
 	resp, err := actcli.GetHCService().IaCPlugin.GetResult(kt, &proto.GetResultReq{
 		CommonInstanceReq: resolveApplyCommonInstanceReq(param),
 		ApplyID:           ckpt.ApplyID,
@@ -137,6 +154,13 @@ func (a ActionIaCApplyNode) stopAndConverge(kt *kit.Kit, flowID, taskID string,
 	stopKt := kt.NewSubKitWithCtx(ctx)
 
 	secrets := extractPriorPrivateSecrets(param.Prior)
+	// 调北向 /stop 前，重新求值 ProviderConfig。
+	if err := a.evalAsyncProviderConfig(stopKt, param); err != nil {
+		cleanErr := sanitizeSensitive(err.Error(), secrets...)
+		logs.Errorf("iac apply stop eval provider_config failed, err: %s, flow_id: %s, task_id: %s, block_id: %s, "+
+			"apply_id: %s, rid: %s", cleanErr, flowID, taskID, param.BlockID, applyID, stopKt.Rid)
+		return fmt.Sprintf("canceled (eval provider_config error: %s)", cleanErr)
+	}
 	inst := resolveApplyCommonInstanceReq(param)
 	stopResp, err := actcli.GetHCService().IaCPlugin.Stop(stopKt, &proto.StopReq{
 		CommonInstanceReq: inst,

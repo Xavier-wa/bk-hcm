@@ -20,14 +20,23 @@
 package actioniac
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	coreiac "hcm/pkg/api/core/iac"
+	dataiac "hcm/pkg/api/data-service/iac"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
 	taskserver "hcm/pkg/api/task-server"
+	dataservice "hcm/pkg/client/data-service"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/criteria/errf"
+	tabletypes "hcm/pkg/dal/table/types"
 	"hcm/pkg/iac/iacstate"
 	"hcm/pkg/iacparser"
 	"hcm/pkg/kit"
+	restcli "hcm/pkg/rest/client"
 	cvt "hcm/pkg/tools/converter"
 
 	"github.com/stretchr/testify/assert"
@@ -35,10 +44,12 @@ import (
 )
 
 func TestBuildResourcePlanReq(t *testing.T) {
+	provCfg := map[string]any{"region": "ap-nanjing"}
 	block := &iacparser.Block{
 		Plugin:           "tencentcloud",
 		PluginInstanceID: "inst-1",
 		TypeName:         "tencentcloud_instance",
+		ProviderConfig:   provCfg,
 		Lifecycle:        &iacparser.Lifecycle{Recompute: []string{"instance_name"}},
 	}
 	prior := &iacstate.StateObject{
@@ -48,21 +59,23 @@ func TestBuildResourcePlanReq(t *testing.T) {
 	}
 	cfg := map[string]any{"availability_zone": "ap-guangzhou-6"}
 
-	// 普通存量更新：透传 Prior 与 Recompute
+	// 普通存量更新：透传 Prior、Recompute 与 Block.ProviderConfig
 	updateReq := buildResourcePlanReq(&taskserver.PlanNodeTaskParam{
 		Block: block,
 		Prior: prior,
 	}, cfg, nil)
+	assert.Equal(t, provCfg, updateReq.ProviderConfig)
 	assert.Equal(t, prior.State, updateReq.PriorState)
 	assert.Equal(t, cvt.ValToPtr(prior.Private), updateReq.PriorPrivate)
 	assert.Equal(t, prior.Identity, updateReq.PriorIdentity)
 	assert.Equal(t, []string{"instance_name"}, updateReq.Recompute)
 
-	// 命中 replace_triggered_by：按新建资源规划，Prior 与 Recompute 全部置空
+	// 命中 replace_triggered_by：按新建资源规划，Prior 与 Recompute 全部置空，ProviderConfig 仍正常透传
 	replaceReq := buildResourcePlanReq(&taskserver.PlanNodeTaskParam{
 		Block: block,
 		Prior: prior,
 	}, cfg, []string{"tencentcloud_security_group.sg.id"})
+	assert.Equal(t, provCfg, replaceReq.ProviderConfig)
 	assert.Nil(t, replaceReq.PriorState)
 	assert.Nil(t, replaceReq.PriorPrivate)
 	assert.Nil(t, replaceReq.PriorIdentity)
@@ -70,8 +83,9 @@ func TestBuildResourcePlanReq(t *testing.T) {
 
 	// 首次新建（Prior == nil）：Prior 与 Recompute 均为空
 	createReq := buildResourcePlanReq(&taskserver.PlanNodeTaskParam{
-		Block: block,
+		Block: &iacparser.Block{Plugin: "tencentcloud", PluginInstanceID: "inst-1", TypeName: "tencentcloud_instance"},
 	}, cfg, nil)
+	assert.Nil(t, createReq.ProviderConfig)
 	assert.Nil(t, createReq.PriorState)
 	assert.Nil(t, createReq.Recompute)
 }
@@ -147,4 +161,111 @@ func TestBuildResourcePlanTaskResult(t *testing.T) {
 	assert.True(t, cvt.PtrToVal(replaced.HasDiff))
 	assert.Equal(t, []string{"cidr_block"}, replaced.ReplacePaths)
 	assert.Equal(t, []string{"tencentcloud_security_group.sg.id"}, replaced.TriggeredBy)
+}
+
+func TestEvalPlanProviderConfigAndApplyProviderWiring(t *testing.T) {
+	upstream := map[string]*UpstreamPlanInfo{
+		"data.bkcmdb_set.cluster": {
+			Result: &taskserver.PlanTaskResult{
+				BlockID:      "data.bkcmdb_set.cluster",
+				PlannedState: map[string]any{"region": "ap-nanjing", "opt_zone": nil},
+			},
+		},
+	}
+
+	// Static provider_config passes through without evaluating upstream
+	staticCfg, err := evalPlanProviderConfig(&iacparser.Block{
+		ProviderConfig: map[string]any{"region": "ap-guangzhou"},
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"region": "ap-guangzhou"}, staticCfg)
+
+	// Dynamic provider_pending_exprs (including true null value) evaluates against upstream PlannedState
+	dynCfg, err := evalPlanProviderConfig(&iacparser.Block{
+		ProviderConfig: map[string]any{"protocol": "HTTPS"},
+		ProviderPendingExprs: map[string]string{
+			"region": "data.bkcmdb_set.cluster.region",
+			"zone":   "data.bkcmdb_set.cluster.opt_zone",
+		},
+	}, upstream)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"protocol": "HTTPS", "region": "ap-nanjing", "zone": nil}, dynCfg)
+
+	// Unresolvable dynamic provider expression blocks Plan immediately instead of skipping
+	_, err = evalPlanProviderConfig(&iacparser.Block{
+		ProviderPendingExprs: map[string]string{"host": `"https://${tencentcloud_tke.new.endpoint}"`},
+	}, upstream)
+	require.Error(t, err)
+
+	// Apply state snapshot persists evaluated ProviderConfig; destroy & deposed destroy use Prior.ProviderConfig
+	evalProv := map[string]any{"region": "ap-nanjing"}
+	blk := &iacparser.Block{
+		Plugin: "tencentcloud", PluginInstanceID: "tc-1", TypeName: "tencentcloud_vpc",
+		DependsOn:      []string{"data.bkcmdb_set.cluster"},
+		ProviderConfig: evalProv,
+	}
+	execReq := buildResourceExecuteReq(&taskserver.ApplyNodeTaskParam{Block: blk}, map[string]any{"cidr": "10.0.0.0/16"})
+	assert.Equal(t, evalProv, execReq.ProviderConfig)
+
+	savedObj := buildStateObjectFromExecute(&taskserver.ApplyNodeTaskParam{Block: blk},
+		&proto.ExecuteResult{State: map[string]any{"id": "vpc-nj"}})
+	assert.Equal(t, evalProv, savedObj.ProviderConfig)
+
+	destroyParam := &taskserver.ApplyNodeTaskParam{
+		Op:         enumor.ApplyOpDestroy,
+		DeposedKey: "deposed-01",
+		Prior: &iacstate.StateObject{
+			Plugin: "tencentcloud", PluginInstanceID: "tc-1", Type: "tencentcloud_vpc",
+			ProviderConfig: map[string]any{"region": "ap-guangzhou"},
+		},
+	}
+	destroyInst := resolveApplyCommonInstanceReq(destroyParam)
+	assert.Equal(t, map[string]any{"region": "ap-guangzhou"}, destroyInst.ProviderConfig)
+
+	// Async reentry/cancel re-evaluates dynamic ProviderPendingExprs from iac_state without persisting to checkpoint
+	act := ActionIaCApplyNode{stateMgr: newMockApplyStateMgr(t, "data.bkcmdb_set.cluster", map[string]any{"region": "ap-nanjing"})}
+	reentryParam := &taskserver.ApplyNodeTaskParam{
+		Op: enumor.ApplyOpApply, RepositoryID: "repo-1",
+		Block: &iacparser.Block{
+			Plugin: "tencentcloud", PluginInstanceID: "tc-1", TypeName: "tencentcloud_vpc",
+			DependsOn:            []string{"data.bkcmdb_set.cluster"},
+			ProviderConfig:       map[string]any{"protocol": "HTTPS"},
+			ProviderPendingExprs: map[string]string{"region": "data.bkcmdb_set.cluster.region"},
+		},
+	}
+	require.NoError(t, act.evalAsyncProviderConfig(kit.New(), reentryParam))
+	assert.Equal(t, map[string]any{"protocol": "HTTPS", "region": "ap-nanjing"},
+		resolveApplyCommonInstanceReq(reentryParam).ProviderConfig)
+}
+
+type mockStateHTTP struct{ handler http.HandlerFunc }
+
+func (m mockStateHTTP) Do(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	m.handler(rec, req)
+	return rec.Result(), nil
+}
+
+type mockStateDisc struct{}
+
+func (mockStateDisc) GetServers() ([]string, error) { return []string{"http://127.0.0.1"}, nil }
+
+func newMockApplyStateMgr(t *testing.T, blockID string, state map[string]any) *iacstate.StateManager {
+	curJSON, err := tabletypes.NewJsonField(&iacstate.StateObject{State: state})
+	require.NoError(t, err)
+	cli := dataservice.NewClient(&restcli.Capability{
+		Client: mockStateHTTP{handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": errf.OK,
+				"data": dataiac.IacStateListResult{Details: []coreiac.IacState{{
+					ID: "s-1", RepositoryID: "repo-1", BlockID: blockID, Current: cvt.ValToPtr(curJSON), Deposed: "{}",
+				}}},
+			})
+		}},
+		Discover: mockStateDisc{},
+	}, "v1")
+	mgr, err := iacstate.NewStateManager(cli)
+	require.NoError(t, err)
+	return mgr
 }

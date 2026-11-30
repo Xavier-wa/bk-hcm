@@ -154,10 +154,18 @@ func (a ActionIaCApplyNode) executeDestroyNode(kt *kit.Kit, flowID string,
 func (a ActionIaCApplyNode) executeApplyOpNode(kt *kit.Kit, flowID string,
 	param *taskserver.ApplyNodeTaskParam) (any, error) {
 
-	evalConfig, err := a.evalApplyConfig(kt, param)
+	evalConfig, err := a.evalPendingExprsFromState(kt, param, param.Block.Config, param.Block.PendingExprs)
 	if err != nil {
 		return &taskserver.ApplyTaskResult{}, failApplyNode(kt, param, err, nil)
 	}
+
+	evalProviderConfig, err := a.evalPendingExprsFromState(
+		kt, param, param.Block.ProviderConfig, param.Block.ProviderPendingExprs,
+	)
+	if err != nil {
+		return &taskserver.ApplyTaskResult{}, failApplyNode(kt, param, err, nil)
+	}
+	param.Block.ProviderConfig = evalProviderConfig
 
 	switch param.Kind {
 	case enumor.BlockKindData:
@@ -170,22 +178,6 @@ func (a ActionIaCApplyNode) executeApplyOpNode(kt *kit.Kit, flowID string,
 		err = errf.Newf(errf.InvalidParameter, "unsupported apply block kind: %s", param.Kind)
 		return &taskserver.ApplyTaskResult{}, failApplyNode(kt, param, err, nil)
 	}
-}
-
-// evalApplyConfig 在 Apply 阶段从状态库读取上游真实输出，一次性全量求值 PendingExprs，任一报错即中断。
-func (a ActionIaCApplyNode) evalApplyConfig(kt *kit.Kit, param *taskserver.ApplyNodeTaskParam) (map[string]any, error) {
-	if len(param.Block.PendingExprs) == 0 {
-		return param.Block.Config, nil
-	}
-	depStates, err := a.stateMgr.GetDependencyStates(kt, param.RepositoryID, param.Block.DependsOn)
-	if err != nil {
-		return nil, fmt.Errorf("load dependency states failed: %w", err)
-	}
-	return iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
-		Config:           param.Block.Config,
-		PendingExprs:     param.Block.PendingExprs,
-		DependencyStates: depStates,
-	})
 }
 
 func (a ActionIaCApplyNode) executeApplyDataNode(kt *kit.Kit, flowID string,
@@ -394,6 +386,7 @@ func buildStateObjectFromBlock(block *iacparser.Block, state map[string]any,
 		DependsOn:        block.DependsOn,
 		Private:          cvt.PtrToVal(private),
 		Identity:         identity,
+		ProviderConfig:   block.ProviderConfig,
 	}
 }
 
@@ -414,6 +407,7 @@ func buildStateObjectFromExecute(param *taskserver.ApplyNodeTaskParam,
 		obj.PluginInstanceID = param.Prior.PluginInstanceID
 		obj.Type = param.Prior.Type
 		obj.DependsOn = param.Prior.DependsOn
+		obj.ProviderConfig = param.Prior.ProviderConfig
 	}
 	return obj
 }
@@ -423,10 +417,11 @@ func priorCommonInstanceReq(prior *iacstate.StateObject) proto.CommonInstanceReq
 		Plugin:           prior.Plugin,
 		PluginInstanceID: prior.PluginInstanceID,
 		TypeName:         prior.Type,
+		ProviderConfig:   prior.ProviderConfig,
 	}
 }
 
-// resolveApplyCommonInstanceReq 提取调用北向 /result 或 /stop 所需的插件三元组（destroy 无 Block，从 Prior 取）。
+// resolveApplyCommonInstanceReq 提取调用北向 /result 或 /stop 所需的插件定位与 ProviderConfig（destroy 无 Block，从 Prior 取）。
 func resolveApplyCommonInstanceReq(param *taskserver.ApplyNodeTaskParam) proto.CommonInstanceReq {
 	if param.Op == enumor.ApplyOpDestroy && param.Prior != nil {
 		return priorCommonInstanceReq(param.Prior)
