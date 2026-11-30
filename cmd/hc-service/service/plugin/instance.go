@@ -34,10 +34,16 @@ import (
 
 // InitService 初始化 hc-service 插件实例服务路由。
 func InitService(cap *capability.Capability) {
-	schemaMgr := schema.NewSchemaManager(cap.ClientSet.DataService(), schema.DefaultSchemaCacheTTL)
+	dataCli := cap.ClientSet.DataService()
+	schemaMgr := schema.NewSchemaManager(dataCli, schema.DefaultSchemaCacheTTL)
+	instanceMgr, err := instance.NewPluginInstanceManager(dataCli, schemaMgr)
+	if err != nil {
+		// 依赖缺失时实例接口无法工作，在服务注册阶段直接失败。
+		logs.Errorf("init plugin instance service failed, err: %v", err)
+		panic(err)
+	}
 	svc := &service{
-		schemaMgr:   schemaMgr,
-		instanceMgr: instance.NewPluginInstanceManager(cap.ClientSet.DataService(), schemaMgr),
+		instanceMgr: instanceMgr,
 	}
 
 	h := rest.NewHandler()
@@ -48,7 +54,6 @@ func InitService(cap *capability.Capability) {
 }
 
 type service struct {
-	schemaMgr   *schema.SchemaManager
 	instanceMgr *instance.PluginInstanceManager
 }
 
@@ -65,7 +70,7 @@ func (svc *service) CreatePluginInstance(cts *rest.Contexts) (any, error) {
 	req := new(hcplugin.PluginInstanceCreateReq)
 	if err := cts.DecodeInto(req); err != nil {
 		logs.Errorf("create plugin instance decode request failed, err: %v, rid: %s", err, cts.Kit.Rid)
-		return nil, errf.NewFromErr(errf.InvalidParameter, err)
+		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
 	}
 
 	if err := req.Validate(); err != nil {
@@ -93,7 +98,7 @@ func (svc *service) UpdatePluginInstance(cts *rest.Contexts) (any, error) {
 	req := new(hcplugin.PluginInstanceUpdateReq)
 	if err := cts.DecodeInto(req); err != nil {
 		logs.Errorf("update plugin instance decode request failed, id: %s, err: %v, rid: %s", id, err, cts.Kit.Rid)
-		return nil, errf.NewFromErr(errf.InvalidParameter, err)
+		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
 	}
 
 	if err := req.Validate(); err != nil {
@@ -124,14 +129,14 @@ func (svc *service) DeletePluginInstance(cts *rest.Contexts) (any, error) {
 	return nil, nil
 }
 
-// GetPluginInstance 获取单条插件实例详情。
+// GetPluginInstance 获取单条插件实例。properties 由 attrs 与未解密的 secret_attrs 合并而成。
 func (svc *service) GetPluginInstance(cts *rest.Contexts) (any, error) {
 	id := cts.PathParameter("id").String()
 	if len(id) == 0 {
 		return nil, errf.New(errf.InvalidParameter, "id is required")
 	}
 
-	res, err := svc.instanceMgr.GetPluginInstance(cts.Kit, id)
+	res, err := svc.instanceMgr.GetPluginInstanceCipher(cts.Kit, id)
 	if err != nil {
 		logs.Errorf("get plugin instance failed, id: %s, err: %v, rid: %s", id, err, cts.Kit.Rid)
 		return nil, err
@@ -140,12 +145,12 @@ func (svc *service) GetPluginInstance(cts *rest.Contexts) (any, error) {
 	return res, nil
 }
 
-// ListPluginInstances 列表查询插件实例。
+// ListPluginInstances 列表查询插件实例。properties 由 attrs 与未解密的 secret_attrs 合并而成。
 func (svc *service) ListPluginInstances(cts *rest.Contexts) (any, error) {
 	req := new(hcplugin.PluginInstanceListReq)
 	if err := cts.DecodeInto(req); err != nil {
 		logs.Errorf("list plugin instances decode request failed, err: %v, rid: %s", err, cts.Kit.Rid)
-		return nil, errf.NewFromErr(errf.InvalidParameter, err)
+		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
 	}
 
 	if err := req.Validate(); err != nil {
@@ -153,7 +158,7 @@ func (svc *service) ListPluginInstances(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	res, err := svc.instanceMgr.ListPluginInstance(cts.Kit, req)
+	res, err := svc.instanceMgr.ListPluginInstanceCipher(cts.Kit, req)
 	if err != nil {
 		logs.Errorf("list plugin instances failed, err: %v, rid: %s", err, cts.Kit.Rid)
 		return nil, err

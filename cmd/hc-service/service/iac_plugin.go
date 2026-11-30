@@ -100,7 +100,10 @@ func (s *Service) initIaCPlugin() error {
 		Enabled:          cfg.HTTP.Enabled,
 		LockLeaseSeconds: cfg.LockLeaseSeconds,
 	})
-	s.pluginRouter = router.New(dataCli, schemaMgr, httpPlugin, poolRegistry, entries)
+	s.pluginRouter, err = router.New(dataCli, schemaMgr, httpPlugin, poolRegistry, entries)
+	if err != nil {
+		return err
+	}
 
 	checkers := make([]check.Checker, 0, 2)
 	if len(entries) > 0 {

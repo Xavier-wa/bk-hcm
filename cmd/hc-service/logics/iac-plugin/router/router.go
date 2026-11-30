@@ -48,18 +48,23 @@ type Service struct {
 	plugins map[string]discovery.PluginEntry
 }
 
-// New 创建北向协议路由器实例。
+// New 创建北向协议路由器实例。dataCli 或 schemaMgr 未完成初始化时返回错误。
 func New(dataCli *dataservice.Client, schemaMgr *pluginschema.SchemaManager, httpPlugin *httpplugin.Service,
-	poolRegistry *pool.PluginRegistry, plugins map[string]discovery.PluginEntry) *Service {
+	poolRegistry *pool.PluginRegistry, plugins map[string]discovery.PluginEntry) (*Service, error) {
+
+	instanceMgr, err := plugininst.NewPluginInstanceManager(dataCli, schemaMgr)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Service{
 		dataCli:      dataCli,
 		schemaMgr:    schemaMgr,
-		instanceMgr:  plugininst.NewPluginInstanceManager(dataCli, schemaMgr),
+		instanceMgr:  instanceMgr,
 		httpPlugin:   httpPlugin,
 		poolRegistry: poolRegistry,
 		plugins:      plugins,
-	}
+	}, nil
 }
 
 func (s *Service) acquireTFAdaptor(kt *kit.Kit, routeCtx *RouteContext, instanceID string) (

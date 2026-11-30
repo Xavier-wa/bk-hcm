@@ -332,7 +332,10 @@ func setupRouterFixture(t testing.TB, cap coreplugin.Capabilities) (*mockDataSto
 	sbSrv := newStubSouthboundServer(t, sbCli)
 	gw := &cc.ApiGateway{Endpoints: []string{sbSrv.URL}, AppCode: "hcm", AppSecret: "sec"}
 	httpPlugin := httpplugin.New(dataCli, nil, gw, schemaMgr, httpplugin.Options{Enabled: true})
-	r := New(dataCli, schemaMgr, httpPlugin, nil, nil)
+	r, err := New(dataCli, schemaMgr, httpPlugin, nil, nil)
+	if err != nil {
+		t.Fatalf("new router failed, err: %v", err)
+	}
 	return store, sbCli, r
 }
 
@@ -717,7 +720,10 @@ func setupTFProviderRouterFixture(t testing.TB) (*mockDataStore, *Service, *pool
 		return err == nil
 	}, 2*time.Second, 10*time.Millisecond)
 
-	r := New(dataCli, schemaMgr, nil, reg, plugins)
+	r, err := New(dataCli, schemaMgr, nil, reg, plugins)
+	if err != nil {
+		t.Fatalf("new router failed, err: %v", err)
+	}
 	return store, r, reg
 }
 
@@ -919,7 +925,8 @@ func TestRouter_TFProviderPoolBusyFastFailAndRecovery(t *testing.T) {
 		return err == nil
 	}, 2*time.Second, 10*time.Millisecond)
 
-	r := New(dataCli, schemaMgr, nil, reg, plugins)
+	r, err := New(dataCli, schemaMgr, nil, reg, plugins)
+	require.NoError(t, err)
 	kt := kit.New()
 	commonRes := proto.CommonInstanceReq{
 		Plugin: "tencentcloud", PluginInstanceID: "tc-inst", TypeName: "tencentcloud_host",

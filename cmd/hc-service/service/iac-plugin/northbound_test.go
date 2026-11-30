@@ -180,7 +180,11 @@ func buildTestRouterService(t *testing.T) *router.Service {
 	sbSrv := newNorthboundStubSouthboundServer(t)
 	gw := &cc.ApiGateway{Endpoints: []string{sbSrv.URL}, AppCode: "hcm", AppSecret: "sec"}
 	httpPlugin := httpplugin.New(dataCli, nil, gw, schemaMgr, httpplugin.Options{Enabled: true})
-	return router.New(dataCli, schemaMgr, httpPlugin, nil, nil)
+	svc, err := router.New(dataCli, schemaMgr, httpPlugin, nil, nil)
+	if err != nil {
+		t.Fatalf("new router service failed, err: %v", err)
+	}
+	return svc
 }
 
 func newTestContainer(t *testing.T) *restful.Container {

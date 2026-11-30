@@ -144,7 +144,11 @@ func setupBenchRouterAndExecutor(b testing.TB, pubPEM, secretVal string) (*route
 	}, "v1")
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
 	httpPlugin := httpplugin.New(dataCli, nil, nil, schemaMgr, httpplugin.Options{})
-	return router.New(dataCli, schemaMgr, httpPlugin, nil, nil), httpPlugin
+	routerSvc, err := router.New(dataCli, schemaMgr, httpPlugin, nil, nil)
+	if err != nil {
+		b.Fatalf("new router service failed, err: %v", err)
+	}
+	return routerSvc, httpPlugin
 }
 
 // BenchmarkNorthboundRouteAndEncrypt benchmarks 1,000 iterations of Router.Resolve + RSA-OAEP launch_config encryption
