@@ -954,3 +954,86 @@ func TestRouter_TFProviderPoolBusyFastFailAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, execRes.Status)
 }
+
+func TestRouter_ResolveProviderConfig(t *testing.T) {
+	store := newMockDataStore()
+	cap := coreplugin.Capabilities{Apply: true, Plan: true}
+	store.plugins["tcloud"] = []coreplugin.IaCPlugin{{
+		ID: "p-1", PluginName: "tcloud", PluginVersion: "1.0.0",
+		Protocol: enumor.IaCPluginProtocolHTTP, State: enumor.IaCPluginStateEnabled,
+	}}
+	ps := newTestPluginSchema("tcloud", "1.0.0", cap)
+	ps.ConfigSchema = &tfjson.Schema{
+		Block: &tfjson.SchemaBlock{
+			Attributes: map[string]*tfjson.SchemaAttribute{
+				"secret_id":  {AttributeType: cty.String, Required: true},
+				"secret_key": {AttributeType: cty.String, Required: true, Sensitive: true},
+				"region":     {AttributeType: cty.String, Optional: true},
+			},
+		},
+	}
+	store.schemas[coreplugin.PluginInfo{Name: "tcloud", Version: "1.0.0"}] = ps
+	store.instances["inst-1"] = &coreplugin.IacPluginInstance{
+		ID:          "inst-1",
+		PluginName:  "tcloud",
+		Attrs:       map[string]any{"secret_id": "AK-1", "region": "ap-guangzhou"},
+		SecretAttrs: map[string]any{"secret_key": "SK-1"},
+	}
+
+	dataCli := newMockDataService(store)
+	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
+	r, err := New(dataCli, schemaMgr, nil, nil, nil)
+	require.NoError(t, err)
+	kt := kit.New()
+
+	t.Run("merge valid provider_config overrides fields and clears nil optional key", func(t *testing.T) {
+		ctx, err := r.Resolve(kt, proto.CommonInstanceReq{
+			Plugin:           "tcloud",
+			PluginInstanceID: "inst-1",
+			TypeName:         "tcloud_host",
+			ProviderConfig:   map[string]any{"region": nil, "secret_key": "SK-OVERRIDE"},
+		}, enumor.IaCPluginOperationExecute)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"secret_id":  "AK-1",
+			"secret_key": "SK-OVERRIDE",
+		}, ctx.Properties)
+	})
+
+	t.Run("invalid provider_config rejected with InvalidParameter and no secret leak", func(t *testing.T) {
+		_, err := r.Resolve(kt, proto.CommonInstanceReq{
+			Plugin:           "tcloud",
+			PluginInstanceID: "inst-1",
+			TypeName:         "tcloud_host",
+			ProviderConfig:   map[string]any{"secret_key": "SK-LEAK-CHECK", "bad_field": "x"},
+		}, enumor.IaCPluginOperationPlan)
+		require.Error(t, err)
+		assert.Equal(t, errf.InvalidParameter, errf.Error(err).Code)
+		assert.NotContains(t, err.Error(), "SK-LEAK-CHECK")
+	})
+
+	t.Run("empty ConfigSchema rejects non-empty provider_config with Aborted but allows empty", func(t *testing.T) {
+		psNoCfg := newTestPluginSchema("tcloud", "1.0.0", cap)
+		psNoCfg.ConfigSchema = nil
+		store.schemas[coreplugin.PluginInfo{Name: "tcloud", Version: "1.0.0"}] = psNoCfg
+		rNoCfg, err := New(dataCli, pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL), nil, nil, nil)
+		require.NoError(t, err)
+
+		_, err = rNoCfg.Resolve(kt, proto.CommonInstanceReq{
+			Plugin:           "tcloud",
+			PluginInstanceID: "inst-1",
+			TypeName:         "tcloud_host",
+			ProviderConfig:   map[string]any{"region": "ap-nanjing"},
+		}, enumor.IaCPluginOperationPlan)
+		require.Error(t, err)
+		assert.Equal(t, errf.Aborted, errf.Error(err).Code)
+
+		ctx, err := rNoCfg.Resolve(kt, proto.CommonInstanceReq{
+			Plugin:           "tcloud",
+			PluginInstanceID: "inst-1",
+			TypeName:         "tcloud_host",
+		}, enumor.IaCPluginOperationPlan)
+		require.NoError(t, err)
+		assert.Equal(t, "ap-guangzhou", ctx.Properties["region"])
+	})
+}

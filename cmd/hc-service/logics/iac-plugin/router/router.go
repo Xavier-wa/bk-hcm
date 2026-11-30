@@ -127,6 +127,20 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		return nil, err
 	}
 
+	if len(commonReq.ProviderConfig) > 0 {
+		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
+			return nil, errf.Newf(errf.Aborted,
+				"provider schema block is empty for plugin %s@%s", commonReq.Plugin, targetPlugin.PluginVersion)
+		}
+		props, err = plugininst.MergeAndValidateProviderConfig(
+			schema.ConfigSchema.Block, props, commonReq.ProviderConfig)
+		if err != nil {
+			logs.Errorf("merge and validate provider_config failed, err: %v, plugin: %s@%s, instance: %s, rid: %s",
+				err, commonReq.Plugin, targetPlugin.PluginVersion, commonReq.PluginInstanceID, kt.Rid)
+			return nil, err
+		}
+	}
+
 	return &RouteContext{
 		Plugin:     targetPlugin,
 		Schema:     schema,
