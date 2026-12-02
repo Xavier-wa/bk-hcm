@@ -25,4 +25,6 @@ const (
 	MaxModuleDepth = 16
 	// RootModuleKey 根模块在 ParseReq.Modules 中的固定 key。
 	RootModuleKey = "."
+	// TFFileSuffix Terraform 配置文件的扩展名。
+	TFFileSuffix = ".tf"
 )

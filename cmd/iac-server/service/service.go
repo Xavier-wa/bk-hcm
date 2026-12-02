@@ -30,13 +30,20 @@ import (
 
 	logicaudit "hcm/cmd/iac-server/logics/audit"
 	"hcm/cmd/iac-server/service/capability"
+	"hcm/cmd/iac-server/service/repository"
+	"hcm/cmd/iac-server/service/spec"
 	"hcm/cmd/iac-server/service/state"
+	crontask "hcm/cmd/iac-server/task"
 	"hcm/pkg/cc"
 	"hcm/pkg/client"
+	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/cron"
+	croncore "hcm/pkg/cron/core"
 	"hcm/pkg/handler"
 	"hcm/pkg/iam/auth"
 	"hcm/pkg/logs"
+	"hcm/pkg/metrics"
 	"hcm/pkg/rest"
 	restcli "hcm/pkg/rest/client"
 	"hcm/pkg/runtime/shutdown"
@@ -54,6 +61,8 @@ type Service struct {
 	serve      *http.Server
 	authorizer auth.Authorizer
 	audit      logicaudit.Interface
+	sd         serviced.ServiceDiscover
+	tasks      map[enumor.CronTask]croncore.Task
 }
 
 // NewService create a service instance.
@@ -88,9 +97,46 @@ func NewService(sd serviced.ServiceDiscover) (*Service, error) {
 		clientSet:  apiClientSet,
 		authorizer: authorizer,
 		audit:      logicaudit.NewAudit(apiClientSet.DataService()),
+		sd:         sd,
+	}
+
+	if err := svr.initCronTask(); err != nil {
+		return nil, err
 	}
 
 	return svr, nil
+}
+
+// initCronTask 初始化并注册 iac-server 定时巡检任务，并在优雅停机时停止调度器。
+func (s *Service) initCronTask() error {
+	if err := cron.Init(context.Background(), metrics.Register()); err != nil {
+		logs.Errorf("init cron scheduler failed, err: %v", err)
+		return err
+	}
+
+	cleanupTask := crontask.NewIacSpecCleanupTask(s.clientSet, s.sd)
+	s.tasks = map[enumor.CronTask]croncore.Task{
+		enumor.CronTaskIacSpecCleanup: cleanupTask,
+	}
+
+	if err := cron.Register([]croncore.Task{cleanupTask}); err != nil {
+		logs.Errorf("register iac spec cleanup cron task failed, err: %v", err)
+		return err
+	}
+
+	go func() {
+		notifier := shutdown.AddNotifier()
+		<-notifier.Signal
+		defer notifier.Done()
+		logs.Infof("start shutdown cron scheduler gracefully...")
+		if err := cron.Stop(); err != nil {
+			logs.Errorf("shutdown cron scheduler failed, err: %v", err)
+			return
+		}
+		logs.Infof("shutdown cron scheduler success...")
+	}()
+
+	return nil
 }
 
 // ListenAndServeRest listen and serve the restful server
@@ -160,9 +206,12 @@ func (s *Service) apiSet() *restful.Container {
 		ApiClient:  s.clientSet,
 		Authorizer: s.authorizer,
 		Audit:      s.audit,
+		Tasks:      s.tasks,
 	}
 
 	state.InitService(c)
+	repository.InitService(c)
+	spec.InitService(c)
 
 	return restful.NewContainer().Add(c.WebService)
 }

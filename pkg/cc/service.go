@@ -598,10 +598,11 @@ func (s *AccountServerSetting) TenantEnable() bool {
 
 // IacServerSetting defines iac server used setting options.
 type IacServerSetting struct {
-	Network Network      `yaml:"network"`
-	Service Service      `yaml:"service"`
-	Log     LogOption    `yaml:"log"`
-	Tenant  TenantConfig `yaml:"tenant"`
+	Network Network       `yaml:"network"`
+	Service Service       `yaml:"service"`
+	Log     LogOption     `yaml:"log"`
+	Tenant  TenantConfig  `yaml:"tenant"`
+	IacSpec IacSpecConfig `yaml:"iacSpec"`
 }
 
 // trySetFlagBindIP try set flag bind ip.
@@ -614,6 +615,7 @@ func (s *IacServerSetting) trySetDefault() {
 	s.Network.trySetDefault()
 	s.Service.trySetDefault()
 	s.Log.trySetDefault()
+	s.IacSpec.trySetDefault()
 }
 
 // Validate IacServerSetting option.
@@ -623,6 +625,10 @@ func (s IacServerSetting) Validate() error {
 	}
 
 	if err := s.Service.validate(); err != nil {
+		return err
+	}
+
+	if err := s.IacSpec.validate(); err != nil {
 		return err
 	}
 
