@@ -1549,3 +1549,82 @@ func (c IaCPluginHTTPConfig) Validate() error {
 
 	return nil
 }
+
+// IacSpecConfig 定义 iac-server 的 Spec 上传限制、写库超时与后台残留清理配置。
+type IacSpecConfig struct {
+	// MaxArchiveBytes 上传请求体与解压有效内容体积上限（字节），默认 200MB。
+	MaxArchiveBytes int64 `yaml:"maxArchiveBytes"`
+	// MaxSingleFileBytes 单个 .tf 文件体积上限（字节），默认 1MB。
+	MaxSingleFileBytes int64 `yaml:"maxSingleFileBytes"`
+	// MaxBatchBytes 节点单批写入字节上限（字节），默认 4MB。
+	MaxBatchBytes int64 `yaml:"maxBatchBytes"`
+	// MaxBatchFiles 节点单批写入行数上限，默认 100。
+	MaxBatchFiles int `yaml:"maxBatchFiles"`
+	// UploadWriteTimeoutSec 节点写库阶段硬超时时间（秒），默认 30。
+	UploadWriteTimeoutSec int `yaml:"uploadWriteTimeoutSec"`
+	// UploadingExpireSec 上传中版本超期阈值（秒），默认 45，必须大于 UploadWriteTimeoutSec。
+	UploadingExpireSec int `yaml:"uploadingExpireSec"`
+	// CleanupIntervalSec 后台残留清理任务巡检间隔（秒），默认 300。
+	CleanupIntervalSec int `yaml:"cleanupIntervalSec"`
+}
+
+// trySetDefault 为未配置（零值）的 IacSpecConfig 字段填充默认值，负数原样保留交由 validate 拦截。
+func (c *IacSpecConfig) trySetDefault() {
+	if c.MaxArchiveBytes == 0 {
+		c.MaxArchiveBytes = constant.DefaultIacSpecMaxArchiveBytes
+	}
+	if c.MaxSingleFileBytes == 0 {
+		c.MaxSingleFileBytes = constant.DefaultIacSpecMaxSingleFileBytes
+	}
+	if c.MaxBatchBytes == 0 {
+		c.MaxBatchBytes = constant.DefaultIacSpecMaxBatchBytes
+	}
+	if c.MaxBatchFiles == 0 {
+		c.MaxBatchFiles = constant.DefaultIacSpecMaxBatchFiles
+	}
+	if c.UploadWriteTimeoutSec == 0 {
+		c.UploadWriteTimeoutSec = constant.DefaultIacSpecUploadWriteTimeoutSec
+	}
+	if c.UploadingExpireSec == 0 {
+		c.UploadingExpireSec = constant.DefaultIacSpecUploadingExpireSec
+	}
+	if c.CleanupIntervalSec == 0 {
+		c.CleanupIntervalSec = constant.DefaultIacSpecCleanupIntervalSec
+	}
+}
+
+// validate 校验 IacSpecConfig 参数范围及超时关系（uploadWriteTimeoutSec < uploadingExpireSec）。
+func (c IacSpecConfig) validate() error {
+	if c.MaxArchiveBytes <= 0 {
+		return fmt.Errorf("iacSpec.maxArchiveBytes should be greater than 0, but got %d", c.MaxArchiveBytes)
+	}
+	if c.MaxSingleFileBytes <= 0 {
+		return fmt.Errorf("iacSpec.maxSingleFileBytes should be greater than 0, but got %d", c.MaxSingleFileBytes)
+	}
+	if c.MaxSingleFileBytes > c.MaxArchiveBytes {
+		return fmt.Errorf("iacSpec.maxSingleFileBytes(%d) should not exceed maxArchiveBytes(%d)",
+			c.MaxSingleFileBytes, c.MaxArchiveBytes)
+	}
+	if c.MaxBatchBytes <= 0 {
+		return fmt.Errorf("iacSpec.maxBatchBytes should be greater than 0, but got %d", c.MaxBatchBytes)
+	}
+	if c.MaxBatchFiles <= 0 || c.MaxBatchFiles > constant.BatchOperationMaxLimit {
+		return fmt.Errorf("iacSpec.maxBatchFiles should be in (0, %d], but got %d",
+			constant.BatchOperationMaxLimit, c.MaxBatchFiles)
+	}
+	if c.UploadWriteTimeoutSec <= 0 {
+		return fmt.Errorf("iacSpec.uploadWriteTimeoutSec should be greater than 0, but got %d",
+			c.UploadWriteTimeoutSec)
+	}
+	if c.UploadingExpireSec <= 0 {
+		return fmt.Errorf("iacSpec.uploadingExpireSec should be greater than 0, but got %d", c.UploadingExpireSec)
+	}
+	if c.UploadWriteTimeoutSec >= c.UploadingExpireSec {
+		return fmt.Errorf("iacSpec.uploadWriteTimeoutSec(%d) must be less than uploadingExpireSec(%d)",
+			c.UploadWriteTimeoutSec, c.UploadingExpireSec)
+	}
+	if c.CleanupIntervalSec <= 0 {
+		return fmt.Errorf("iacSpec.cleanupIntervalSec should be greater than 0, but got %d", c.CleanupIntervalSec)
+	}
+	return nil
+}

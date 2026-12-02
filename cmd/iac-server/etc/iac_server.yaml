@@ -65,3 +65,20 @@ log:
 # defines tenant related configuration
 tenant:
   enabled: false
+
+# defines iac spec upload and cleanup related configuration
+iacSpec:
+  # maxArchiveBytes is max upload body and extracted content size in bytes (default 200MB).
+  maxArchiveBytes: 209715200
+  # maxSingleFileBytes is max size of a single .tf file in bytes (default 1MB).
+  maxSingleFileBytes: 1048576
+  # maxBatchBytes is max total bytes per spec node batch write (default 4MB).
+  maxBatchBytes: 4194304
+  # maxBatchFiles is max node count per batch write (default 100, <= 100).
+  maxBatchFiles: 100
+  # uploadWriteTimeoutSec is hard write timeout in seconds during spec upload (default 30).
+  uploadWriteTimeoutSec: 30
+  # uploadingExpireSec is expire threshold in seconds for uploading spec (default 45, must > uploadWriteTimeoutSec).
+  uploadingExpireSec: 45
+  # cleanupIntervalSec is background cleanup patrol interval in seconds (default 300).
+  cleanupIntervalSec: 300

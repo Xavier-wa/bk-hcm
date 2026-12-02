@@ -37,4 +37,6 @@ const (
 	DefaultIaCAsyncCancelGracePeriodSec = 30
 	// DefaultIaCAsyncCancelGracePollIntervalSec 取消后等待远端停止期间的轮询间隔（秒）。
 	DefaultIaCAsyncCancelGracePollIntervalSec = 1
+	// TFFileSuffix Terraform 配置文件的扩展名。
+	TFFileSuffix = ".tf"
 )

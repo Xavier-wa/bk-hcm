@@ -23,6 +23,8 @@ package capability
 import (
 	"hcm/cmd/iac-server/logics/audit"
 	"hcm/pkg/client"
+	"hcm/pkg/criteria/enumor"
+	croncore "hcm/pkg/cron/core"
 	"hcm/pkg/iam/auth"
 
 	"github.com/emicklei/go-restful/v3"
@@ -34,4 +36,5 @@ type Capability struct {
 	ApiClient  *client.ClientSet
 	Authorizer auth.Authorizer
 	Audit      audit.Interface
+	Tasks      map[enumor.CronTask]croncore.Task
 }
