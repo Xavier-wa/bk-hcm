@@ -41,7 +41,7 @@ import (
 type service struct {
 	client     *client.ClientSet
 	authorizer auth.Authorizer
-	cleaner    *residueCleaner
+	cleaner    *specCleaner
 }
 
 // InitService 初始化并注册业务视角 IaC Spec 上传、查询浏览、执行及内部清理触发路由。
@@ -49,7 +49,7 @@ func InitService(cap *capability.Capability) {
 	svc := &service{
 		client:     cap.ApiClient,
 		authorizer: cap.Authorizer,
-		cleaner:    newResidueCleaner(cap.ApiClient),
+		cleaner:    newSpecCleaner(cap.ApiClient),
 	}
 
 	h := rest.NewHandler()
@@ -68,7 +68,7 @@ func InitService(cap *capability.Capability) {
 // CleanExpiredSpecs 内部触发路由：立即执行一轮 IaC Spec 失败与超期残留清理，与定时任务共用同一实现。
 func (svc *service) CleanExpiredSpecs(cts *rest.Contexts) (any, error) {
 	if err := svc.cleaner.CleanExpiredAndFailed(cts.Kit); err != nil {
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	return nil, nil
 }
@@ -82,7 +82,7 @@ func (svc *service) getBizRepository(kt *kit.Kit, bkBizID int64, repositoryID st
 	if err != nil {
 		logs.Errorf("get iac repository failed, err: %v, id: %s, bk_biz_id: %d, rid: %s",
 			err, repositoryID, bkBizID, kt.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return nil, errf.Newf(errf.RecordNotFound, "iac repository %s not found", repositoryID)
@@ -99,7 +99,7 @@ func (svc *service) getBizSpec(kt *kit.Kit, bkBizID int64, specID string) (*core
 	if err != nil {
 		logs.Errorf("get iac spec failed, err: %v, spec_id: %s, bk_biz_id: %d, rid: %s",
 			err, specID, bkBizID, kt.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return nil, errf.Newf(errf.RecordNotFound, "iac spec %s not found", specID)
@@ -124,15 +124,4 @@ func isSpecExpired(sp *coreiac.IacSpec, cutoff time.Time) bool {
 		}
 	}
 	return false
-}
-
-// preserveErrCode 若错误已为带业务错误码的 errf.ErrorF 则原样返回，否则包装为 Aborted。
-func preserveErrCode(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := err.(*errf.ErrorF); ok {
-		return err
-	}
-	return errf.NewFromErr(errf.Aborted, err)
 }

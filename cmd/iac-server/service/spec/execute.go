@@ -115,7 +115,7 @@ func (e *specExecutor) loadUploadedSpec(kt *kit.Kit) error {
 	if err != nil {
 		logs.Errorf("get iac spec by version failed, err: %v, repository_id: %s, version: %s, rid: %s",
 			err, e.repositoryID, e.req.Version, kt.Rid)
-		return preserveErrCode(err)
+		return err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return errf.Newf(errf.RecordNotFound, "iac spec version %q not found", e.req.Version)
@@ -157,7 +157,7 @@ func (e *specExecutor) listAllSpecNodes(kt *kit.Kit) ([]coreiac.IacSpecNode, err
 		})
 		if err != nil {
 			logs.Errorf("list all spec nodes failed, err: %v, spec_id: %s, rid: %s", err, e.spec.ID, kt.Rid)
-			return nil, preserveErrCode(err)
+			return nil, err
 		}
 		if res == nil || len(res.Details) == 0 {
 			break

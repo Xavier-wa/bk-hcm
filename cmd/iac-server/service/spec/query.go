@@ -88,7 +88,7 @@ func (svc *service) ListSpec(cts *rest.Contexts) (any, error) {
 	if err != nil {
 		logs.Errorf("list iac spec via data-service failed, err: %v, repository_id: %s, rid: %s",
 			err, repositoryID, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 
 	if req.Page.Count {
@@ -178,7 +178,7 @@ func (svc *service) listSpecNodesByIDs(kt *kit.Kit, specID string, level int,
 	})
 	if err != nil {
 		logs.Errorf("list iac spec nodes by ids failed, err: %v, spec_id: %s, rid: %s", err, specID, kt.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil {
 		return nil, nil
@@ -202,7 +202,7 @@ func (svc *service) listSpecNodesByLevel(kt *kit.Kit, specID string, level int) 
 		if err != nil {
 			logs.Errorf("list iac spec nodes by level failed, err: %v, spec_id: %s, level: %d, rid: %s",
 				err, specID, level, kt.Rid)
-			return nil, preserveErrCode(err)
+			return nil, err
 		}
 		if res == nil || len(res.Details) == 0 {
 			break
@@ -271,7 +271,7 @@ func (svc *service) GetSpecNodeFile(cts *rest.Contexts) (any, error) {
 	if err != nil {
 		logs.Errorf("get iac spec node file failed, err: %v, spec_id: %s, node_id: %s, rid: %s",
 			err, specID, nodeID, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return nil, errf.Newf(errf.RecordNotFound, "iac spec file node %s not found", nodeID)
