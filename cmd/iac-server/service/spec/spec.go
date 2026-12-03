@@ -41,6 +41,7 @@ import (
 type service struct {
 	client     *client.ClientSet
 	authorizer auth.Authorizer
+	cleaner    *residueCleaner
 }
 
 // InitService 初始化并注册业务视角 IaC Spec 上传、查询浏览、执行及内部清理触发路由。
@@ -48,6 +49,7 @@ func InitService(cap *capability.Capability) {
 	svc := &service{
 		client:     cap.ApiClient,
 		authorizer: cap.Authorizer,
+		cleaner:    newResidueCleaner(cap.ApiClient),
 	}
 
 	h := rest.NewHandler()
@@ -58,19 +60,14 @@ func InitService(cap *capability.Capability) {
 	h.Add("GetSpecNodeFile", http.MethodGet, "/bizs/{bk_biz_id}/spec/{spec_id}/node/{id}", svc.GetSpecNodeFile)
 	h.Add("ExecuteSpec", http.MethodPost, "/bizs/{bk_biz_id}/repository/{repository_id}/spec/execute", svc.ExecuteSpec)
 
-	cleanupURL := "/iac_spec/cleanup"
-	if cap.Tasks != nil {
-		if cleanupTask, ok := cap.Tasks[enumor.CronTaskIacSpecCleanup]; ok && cleanupTask != nil {
-			cleanupURL = cleanupTask.GetURL()
-		}
-	}
-	h.Add("CleanExpiredSpecs", http.MethodPost, cleanupURL, svc.CleanExpiredSpecs)
+	h.Add("CleanExpiredSpecs", http.MethodPost,
+		cap.Tasks[enumor.CronTaskIacSpecCleanup].GetURL(), svc.CleanExpiredSpecs)
 	h.Load(cap.WebService)
 }
 
 // CleanExpiredSpecs 内部触发路由：立即执行一轮 IaC Spec 失败与超期残留清理，与定时任务共用同一实现。
 func (svc *service) CleanExpiredSpecs(cts *rest.Contexts) (any, error) {
-	if err := CleanExpiredAndFailedSpecs(cts.Kit, svc.client); err != nil {
+	if err := svc.cleaner.CleanExpiredAndFailed(cts.Kit); err != nil {
 		return nil, preserveErrCode(err)
 	}
 	return nil, nil

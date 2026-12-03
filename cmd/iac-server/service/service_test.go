@@ -29,8 +29,11 @@ import (
 	"testing"
 	"time"
 
+	"hcm/cmd/iac-server/task"
 	"hcm/pkg/cc"
+	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	croncore "hcm/pkg/cron/core"
 	"hcm/pkg/handler"
 	"hcm/pkg/metrics"
 	"hcm/pkg/rest"
@@ -40,6 +43,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+func newTestService() *Service {
+	return &Service{
+		tasks: map[enumor.CronTask]croncore.Task{
+			enumor.CronTaskIacSpecCleanup: task.NewIacSpecCleanupTask(nil, nil),
+		},
+	}
+}
 
 func buildTestMux(svc *Service) *http.ServeMux {
 	_ = ctl.LoadCtl(cmd.WithLog())
@@ -62,7 +73,7 @@ func TestService_ProbesAndMetricsHealthy(t *testing.T) {
 		healthzCheck = origCheck
 	}()
 
-	svc := &Service{}
+	svc := newTestService()
 	mux := buildTestMux(svc)
 
 	testCases := []struct {
@@ -139,7 +150,7 @@ func TestService_ProbesAndMetricsHealthy(t *testing.T) {
 // TestService_ProbesDuringShutdown tests that /alivez and /healthz return 503 and UnHealthy when shutting down (AC-006).
 func TestService_ProbesDuringShutdown(t *testing.T) {
 	cc.InitService(cc.IacServerName)
-	svc := &Service{}
+	svc := newTestService()
 	mux := buildTestMux(svc)
 
 	shutdown.SignalShutdownGracefully()

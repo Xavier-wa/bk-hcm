@@ -35,6 +35,27 @@ import (
 	"hcm/pkg/rest"
 )
 
+// specExecutor 封装单次 Spec 执行请求的上下文与阶段产物（每次请求独立创建，天然并发安全）。
+type specExecutor struct {
+	svc          *service
+	bkBizID      int64
+	repositoryID string
+	req          *iacproto.ExecuteSpecReq
+
+	spec    *coreiac.IacSpec
+	modules map[string]map[string][]byte
+}
+
+// newExecutor 为单次执行请求创建独立的 specExecutor 实例。
+func (svc *service) newExecutor(bkBizID int64, repositoryID string, req *iacproto.ExecuteSpecReq) *specExecutor {
+	return &specExecutor{
+		svc:          svc,
+		bkBizID:      bkBizID,
+		repositoryID: repositoryID,
+		req:          req,
+	}
+}
+
 // ExecuteSpec 按已上传版本号触发 Spec 执行：校验业务权限、仓库归属与 status=uploaded，
 // 沿目录树 children_node_ids 还原模块源码并调用 iacparser.Parse；DAG 编排提交就绪前返回明确错误且不回写执行版本。
 func (svc *service) ExecuteSpec(cts *rest.Contexts) (any, error) {
@@ -58,82 +79,84 @@ func (svc *service) ExecuteSpec(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	// 1. 校验仓库归属当前业务，并按 (bk_biz_id, repository_id, version) 定位目标 Spec 版本。
 	if _, err := svc.getBizRepository(cts.Kit, bkBizID, repositoryID); err != nil {
 		return nil, err
 	}
-	sp, err := svc.getRepoSpecByVersion(cts.Kit, bkBizID, repositoryID, req.Version)
-	if err != nil {
-		return nil, err
-	}
-	if sp.Status != enumor.IacSpecStatusUploaded {
-		return nil, errf.Newf(errf.InvalidParameter,
-			"iac spec version %q status is %s, only uploaded version can be executed", req.Version, sp.Status)
-	}
 
-	// 2. 分页拉取该版本全部节点，并从 level=0 根节点沿 children_node_ids 还原 Modules。
-	allNodes, err := svc.listAllSpecNodes(cts.Kit, sp.ID)
-	if err != nil {
-		return nil, err
-	}
-	modules, err := iacspec.RestoreModulesFromNodes(allNodes)
-	if err != nil {
-		logs.Errorf("restore modules from spec nodes failed, err: %v, spec_id: %s, rid: %s",
-			err, sp.ID, cts.Kit.Rid)
-		return nil, err
-	}
+	return svc.newExecutor(bkBizID, repositoryID, req).Execute(cts.Kit)
+}
 
-	// 3. 调用 iacparser.Parse 展开多模块与变量绑定（缺失必填变量由解析器返回 missing required variable）。
-	parseRes, err := iacparser.NewParser().Parse(&iacparser.ParseReq{
-		Modules: modules,
-		Vars:    req.Vars,
-	})
-	if err != nil {
-		logs.Errorf("parse iac spec for execution failed, err: %v, spec_id: %s, version: %s, rid: %s",
-			err, sp.ID, req.Version, cts.Kit.Rid)
-		return nil, errf.Newf(errf.InvalidParameter, "parse spec failed: %v", err)
+// Execute 按 loadUploadedSpec -> restoreModules -> parseSpec 顺序驱动单次 Spec 执行。
+func (e *specExecutor) Execute(kt *kit.Kit) (any, error) {
+	if err := e.loadUploadedSpec(kt); err != nil {
+		return nil, err
 	}
-	logs.Infof("parse iac spec for execution success, spec_id: %s, version: %s, blocks: %d, rid: %s",
-		sp.ID, req.Version, len(parseRes.Blocks), cts.Kit.Rid)
+	if err := e.restoreModules(kt); err != nil {
+		return nil, err
+	}
+	if _, err := e.parseSpec(kt); err != nil {
+		return nil, err
+	}
 
 	// TODO: submit plan flow and return run_id
 	return nil, errf.New(errf.Aborted, "plan flow orchestration is not implemented yet")
 }
 
-// getRepoSpecByVersion 按业务、仓库与版本号查询单条 iac_spec 记录。
-func (svc *service) getRepoSpecByVersion(kt *kit.Kit, bkBizID int64, repositoryID,
-	version string) (*coreiac.IacSpec, error) {
-
-	res, err := svc.client.DataService().Global.IacSpec.List(kt, &dataiac.IacSpecListReq{
+// loadUploadedSpec 按 (bk_biz_id, repository_id, version) 定位目标 Spec 并确认其已处于 uploaded 状态。
+func (e *specExecutor) loadUploadedSpec(kt *kit.Kit) error {
+	res, err := e.svc.client.DataService().Global.IacSpec.List(kt, &dataiac.IacSpecListReq{
 		Filter: tools.ExpressionAnd(
-			tools.RuleEqual("bk_biz_id", bkBizID),
-			tools.RuleEqual("repository_id", repositoryID),
-			tools.RuleEqual("version", version),
+			tools.RuleEqual("bk_biz_id", e.bkBizID),
+			tools.RuleEqual("repository_id", e.repositoryID),
+			tools.RuleEqual("version", e.req.Version),
 		),
 		Page: &core.BasePage{Start: 0, Limit: 1},
 	})
 	if err != nil {
 		logs.Errorf("get iac spec by version failed, err: %v, repository_id: %s, version: %s, rid: %s",
-			err, repositoryID, version, kt.Rid)
-		return nil, preserveErrCode(err)
+			err, e.repositoryID, e.req.Version, kt.Rid)
+		return preserveErrCode(err)
 	}
 	if res == nil || len(res.Details) == 0 {
-		return nil, errf.Newf(errf.RecordNotFound, "iac spec version %q not found", version)
+		return errf.Newf(errf.RecordNotFound, "iac spec version %q not found", e.req.Version)
 	}
-	return &res.Details[0], nil
+
+	sp := &res.Details[0]
+	if sp.Status != enumor.IacSpecStatusUploaded {
+		return errf.Newf(errf.InvalidParameter,
+			"iac spec version %q status is %s, only uploaded version can be executed", e.req.Version, sp.Status)
+	}
+	e.spec = sp
+	return nil
 }
 
-// listAllSpecNodes 分页拉取指定 spec_id 的全部目录与文件节点（含正文 content）。
-func (svc *service) listAllSpecNodes(kt *kit.Kit, specID string) ([]coreiac.IacSpecNode, error) {
+// restoreModules 分页拉取该版本全部节点，并从 level=0 根节点沿 children_node_ids 还原模块源码。
+func (e *specExecutor) restoreModules(kt *kit.Kit) error {
+	allNodes, err := e.listAllSpecNodes(kt)
+	if err != nil {
+		return err
+	}
+	modules, err := iacspec.RestoreModulesFromNodes(allNodes)
+	if err != nil {
+		logs.Errorf("restore modules from spec nodes failed, err: %v, spec_id: %s, rid: %s",
+			err, e.spec.ID, kt.Rid)
+		return err
+	}
+	e.modules = modules
+	return nil
+}
+
+// listAllSpecNodes 分页拉取目标 spec_id 的全部目录与文件节点（含正文 content）。
+func (e *specExecutor) listAllSpecNodes(kt *kit.Kit) ([]coreiac.IacSpecNode, error) {
 	result := make([]coreiac.IacSpecNode, 0)
 	var start uint32
 	for {
-		res, err := svc.client.DataService().Global.IacSpecNode.List(kt, &dataiac.IacSpecNodeListReq{
-			Filter: tools.EqualExpression("spec_id", specID),
+		res, err := e.svc.client.DataService().Global.IacSpecNode.List(kt, &dataiac.IacSpecNodeListReq{
+			Filter: tools.EqualExpression("spec_id", e.spec.ID),
 			Page:   &core.BasePage{Start: start, Limit: core.DefaultMaxPageLimit},
 		})
 		if err != nil {
-			logs.Errorf("list all spec nodes failed, err: %v, spec_id: %s, rid: %s", err, specID, kt.Rid)
+			logs.Errorf("list all spec nodes failed, err: %v, spec_id: %s, rid: %s", err, e.spec.ID, kt.Rid)
 			return nil, preserveErrCode(err)
 		}
 		if res == nil || len(res.Details) == 0 {
@@ -146,4 +169,20 @@ func (svc *service) listAllSpecNodes(kt *kit.Kit, specID string) ([]coreiac.IacS
 		start += uint32(core.DefaultMaxPageLimit)
 	}
 	return result, nil
+}
+
+// parseSpec 调用 iacparser.Parse 展开多模块与变量绑定（缺失必填变量由解析器返回 missing required variable）。
+func (e *specExecutor) parseSpec(kt *kit.Kit) (*iacparser.ParseResult, error) {
+	parseRes, err := iacparser.NewParser().Parse(&iacparser.ParseReq{
+		Modules: e.modules,
+		Vars:    e.req.Vars,
+	})
+	if err != nil {
+		logs.Errorf("parse iac spec for execution failed, err: %v, spec_id: %s, version: %s, rid: %s",
+			err, e.spec.ID, e.req.Version, kt.Rid)
+		return nil, errf.Newf(errf.InvalidParameter, "parse spec failed: %v", err)
+	}
+	logs.Infof("parse iac spec for execution success, spec_id: %s, version: %s, blocks: %d, rid: %s",
+		e.spec.ID, e.req.Version, len(parseRes.Blocks), kt.Rid)
+	return parseRes, nil
 }

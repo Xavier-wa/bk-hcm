@@ -7,8 +7,6 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at http://opensource.org/licenses/MIT
  * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on
- * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
  * either express or implied. See the License for the
  * specific language governing permissions and limitations under the License.
  *
@@ -22,10 +20,7 @@ package spec
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"mime"
 	"net/http"
-	"strings"
 	"time"
 
 	"hcm/cmd/iac-server/service/capability"
@@ -46,11 +41,29 @@ import (
 	"hcm/pkg/rest"
 )
 
-// parsedUploadInput 汇总双模式（multipart 压缩包与 JSON modules）解析后的标准化上传参数。
-type parsedUploadInput struct {
-	version string
-	memo    *string
-	modules map[string]map[string]string
+// specUploader 封装单次 Spec 上传请求的上下文与阶段产物（每次请求独立创建，天然并发安全）。
+type specUploader struct {
+	svc     *service
+	cleaner *residueCleaner
+	cfg     cc.IacSpecConfig
+
+	bkBizID      int64
+	repositoryID string
+	payload      *uploadPayload
+	inspectRes   *iacparser.InspectResult
+	tree         *iacspec.NodeTree
+	specID       string
+}
+
+// newUploader 为单次上传请求创建独立的 specUploader 实例。
+func (svc *service) newUploader(bkBizID int64, repositoryID string) *specUploader {
+	return &specUploader{
+		svc:          svc,
+		cleaner:      svc.cleaner,
+		cfg:          cc.IacServer().IacSpec,
+		bkBizID:      bkBizID,
+		repositoryID: repositoryID,
+	}
 }
 
 // UploadSpec 实现不可变 Spec 版本的双模式上传、一次 Inspect 静态预检与 Provider 绑定、
@@ -66,203 +79,107 @@ func (svc *service) UploadSpec(cts *rest.Contexts) (any, error) {
 		return nil, errf.New(errf.InvalidParameter, "repository_id is required")
 	}
 
-	// 1. 校验目标仓库存在且归属当前业务。
 	if _, err := svc.getBizRepository(cts.Kit, bkBizID, repositoryID); err != nil {
 		return nil, err
 	}
 
-	cfg := cc.IacServer().IacSpec
+	return svc.newUploader(bkBizID, repositoryID).Upload(cts.Kit, cts.Request.Request)
+}
 
-	// 2. 按 Content-Type 解析 multipart/form-data 或 application/json 并完成流式安全过滤。
-	input, err := parseUploadInput(cts.Request.Request, cfg)
-	if err != nil {
-		logs.Errorf("parse upload spec input failed, err: %v, repository_id: %s, rid: %s",
-			err, repositoryID, cts.Kit.Rid)
+// Upload 按 prepare -> checkConflicts -> reserve -> write -> activate 顺序驱动单次 Spec 上传。
+func (u *specUploader) Upload(kt *kit.Kit, req *http.Request) (*iacproto.UploadSpecResp, error) {
+	// 在任何写库之前完成输入解析、单次 Inspect 静态预检与内存目录树构建。
+	if err := u.prepare(kt, req); err != nil {
 		return nil, err
 	}
 
-	// 3. 在任何数据库写入之前，对过滤后的源码只调用一次 iacparser.Inspect，同步完成静态预检与 Provider 绑定解析。
-	inspectRes, err := iacparser.Inspect(&iacparser.InspectReq{
-		Modules: stringModulesToBytes(input.modules),
-	})
-	if err != nil {
-		logs.Errorf("inspect iac spec failed, err: %v, repository_id: %s, version: %s, rid: %s",
-			err, repositoryID, input.version, cts.Kit.Rid)
-		return nil, errf.Newf(errf.InvalidParameter, "static inspection failed: %v", err)
-	}
-	logs.V(3).Infof("inspect iac spec success, repository_id: %s, version: %s, provider_bindings: %d, rid: %s",
-		repositoryID, input.version, len(inspectRes.ProviderBindings), cts.Kit.Rid)
-
-	// 4. 在内存中从根目录递归构建完整目录树，确保结构合法后再进入写库阶段。
-	tree, err := iacspec.BuildTree(input.modules)
-	if err != nil {
+	// 校验版本冲突与并发上传，顺带清理历史 upload_failed 与超期 uploading 残留以支持原版本号重传。
+	if err := u.checkConflictsAndCleanHistory(kt); err != nil {
 		return nil, err
 	}
 
-	// 5. 前置校验版本冲突与活跃并发上传，并对历史 upload_failed 及超期 uploading 残留执行兜底清理。
-	if err := svc.checkConflictsAndCleanHistory(cts.Kit, repositoryID, input.version, cfg); err != nil {
+	// 创建 status="uploading" 占位记录（同版本并发由数据库唯一索引兜底返回 RecordDuplicated）。
+	if err := u.reserveUploadingSpec(kt); err != nil {
 		return nil, err
 	}
 
-	// 6. 创建 status="uploading" 的版本占位记录（同版本并发由数据库唯一索引兜底返回 RecordDuplicated）。
-	specID, err := svc.createUploadingSpec(cts.Kit, bkBizID, repositoryID, input.version, input.memo)
-	if err != nil {
-		return nil, err
-	}
-
-	// 7. 绑定写库硬超时上下文，自顶向下按层批量创建节点并回填目录 children_node_ids；
-	//    任一步失败、超时或客户端断连均用独立 10s 上下文置 upload_failed 并即时清理已写节点。
-	if err := svc.writeSpecTreeWithTimeout(cts.Kit, repositoryID, specID, tree, cfg); err != nil {
-		cleanupKit, cancelCleanup := newDetachedCleanupKit(cts.Kit)
+	// 写库硬超时保护；失败或客户端断连时使用独立 10s 后台上下文即时清理已写数据。
+	if err := u.writeTreeWithTimeout(kt); err != nil {
+		cleanupKit, cancelCleanup := newDetachedCleanupKit(kt)
 		defer cancelCleanup()
-		MarkFailedAndCleanArtifacts(cleanupKit, svc.client, specID)
+		u.cleaner.MarkFailedAndClean(cleanupKit, u.specID)
 		return nil, err
 	}
 
-	// 8. 全部节点与目录回填成功后，先确认仍为 uploading，再顺序更新 spec.status=uploaded 与 repository.latest_version。
-	if err := svc.activateUploadedSpec(cts.Kit, bkBizID, repositoryID, specID, input.version); err != nil {
+	// 复核 uploading 后顺序更新 iac_spec.status=uploaded 与 iac_repository.latest_version。
+	if err := u.activate(kt); err != nil {
 		return nil, err
 	}
 
 	logs.Infof("upload iac spec success, repository_id: %s, spec_id: %s, version: %s, rid: %s",
-		repositoryID, specID, input.version, cts.Kit.Rid)
+		u.repositoryID, u.specID, u.payload.version, kt.Rid)
 	return &iacproto.UploadSpecResp{
-		SpecID:             specID,
-		RepositoryID:       repositoryID,
-		Version:            input.version,
-		LatestVersion:      input.version,
+		SpecID:             u.specID,
+		RepositoryID:       u.repositoryID,
+		Version:            u.payload.version,
+		LatestVersion:      u.payload.version,
 		Status:             enumor.IacSpecStatusUploaded,
 		ImportedStateCount: 0,
 	}, nil
 }
 
-// parseUploadInput 按请求 Content-Type 分发至 multipart 压缩包模式或 application/json 模式并完成过滤校验。
-func parseUploadInput(req *http.Request, cfg cc.IacSpecConfig) (*parsedUploadInput, error) {
-	if req == nil || req.Body == nil {
-		return nil, errf.New(errf.InvalidParameter, "request body is empty")
-	}
-
-	extractOpt := iacspec.ExtractOptions{
-		MaxArchiveBytes:    cfg.MaxArchiveBytes,
-		MaxSingleFileBytes: cfg.MaxSingleFileBytes,
-	}
-
-	mediaType, _, _ := mime.ParseMediaType(req.Header.Get(constant.ContentTypeHeaderKey))
-	if strings.EqualFold(mediaType, constant.ContentTypeMultipartForm) {
-		return parseMultipartUpload(req, cfg.MaxArchiveBytes, extractOpt)
-	}
-	return parseJSONUpload(req, cfg.MaxArchiveBytes, extractOpt)
-}
-
-// parseMultipartUpload 解析 multipart/form-data（version、可选 memo、file 压缩包）并流式过滤提取 .tf 文件。
-func parseMultipartUpload(req *http.Request, maxBodyBytes int64,
-	extractOpt iacspec.ExtractOptions) (*parsedUploadInput, error) {
-
-	// 使用 LimitReader 限制 multipart 总请求体大小，超限时返回 InvalidParameter。
-	limitedBody := &io.LimitedReader{R: req.Body, N: maxBodyBytes + 1}
-	req.Body = io.NopCloser(limitedBody)
-
-	// file 字段在 maxMemory 内留在内存，超出部分由标准库写入临时文件。
-	if err := req.ParseMultipartForm(constant.IacSpecMultipartFormMaxMemory); err != nil {
-		if limitedBody.N == 0 {
-			return nil, errf.Newf(errf.InvalidParameter, "upload request body exceeds max limit %d", maxBodyBytes)
-		}
-		return nil, errf.Newf(errf.InvalidParameter, "parse multipart form failed: %v", err)
-	}
-	if req.MultipartForm != nil {
-		defer func() { _ = req.MultipartForm.RemoveAll() }()
-	}
-	if limitedBody.N == 0 {
-		return nil, errf.Newf(errf.InvalidParameter, "upload request body exceeds max limit %d", maxBodyBytes)
-	}
-
-	version := strings.TrimSpace(req.FormValue("version"))
-	if err := iacproto.ValidateSpecVersion(version); err != nil {
-		return nil, errf.NewFromErr(errf.InvalidParameter, err)
-	}
-
-	var memoPtr *string
-	if vals, ok := req.MultipartForm.Value["memo"]; ok && len(vals) > 0 {
-		m := vals[0]
-		memoPtr = &m
-		if err := iacproto.ValidateSpecMemo(memoPtr); err != nil {
-			return nil, errf.NewFromErr(errf.InvalidParameter, err)
-		}
-	}
-
-	file, header, err := req.FormFile("file")
+// prepare 解析上传请求体、执行单次 Inspect 预检并在内存中构建完整目录树。
+func (u *specUploader) prepare(kt *kit.Kit, req *http.Request) error {
+	payload, err := selectInputParser(req).Parse(req, u.cfg)
 	if err != nil {
-		return nil, errf.Newf(errf.InvalidParameter, "form field 'file' is required: %v", err)
+		logs.Errorf("parse upload spec input failed, err: %v, repository_id: %s, rid: %s",
+			err, u.repositoryID, kt.Rid)
+		return err
 	}
-	defer func() { _ = file.Close() }()
+	u.payload = payload
 
-	modules, err := iacspec.ExtractFromArchive(header.Filename, file, extractOpt)
+	// 对过滤后的源码只调用一次 Inspect，同步完成静态预检与 Provider 绑定解析。
+	inspectRes, err := iacparser.Inspect(&iacparser.InspectReq{
+		Modules: stringModulesToBytes(payload.modules),
+	})
 	if err != nil {
-		return nil, err
+		logs.Errorf("inspect iac spec failed, err: %v, repository_id: %s, version: %s, rid: %s",
+			err, u.repositoryID, payload.version, kt.Rid)
+		return errf.Newf(errf.InvalidParameter, "static inspection failed: %v", err)
 	}
+	u.inspectRes = inspectRes
+	logs.V(3).Infof("inspect iac spec success, repository_id: %s, version: %s, provider_bindings: %d, rid: %s",
+		u.repositoryID, payload.version, len(inspectRes.ProviderBindings), kt.Rid)
 
-	return &parsedUploadInput{
-		version: version,
-		memo:    memoPtr,
-		modules: modules,
-	}, nil
-}
-
-// parseJSONUpload 解析 application/json 请求体并按与压缩包一致的规则规范化过滤 modules。
-func parseJSONUpload(req *http.Request, maxBodyBytes int64,
-	extractOpt iacspec.ExtractOptions) (*parsedUploadInput, error) {
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, maxBodyBytes+1))
+	tree, err := iacspec.BuildTree(payload.modules)
 	if err != nil {
-		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
+		return err
 	}
-	if int64(len(bodyBytes)) > maxBodyBytes {
-		return nil, errf.Newf(errf.InvalidParameter, "upload request body exceeds max limit %d", maxBodyBytes)
-	}
-
-	jsonReq := new(iacproto.UploadSpecJSONReq)
-	if err := json.Unmarshal(bodyBytes, jsonReq); err != nil {
-		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
-	}
-	if err := jsonReq.Validate(); err != nil {
-		return nil, errf.NewFromErr(errf.InvalidParameter, err)
-	}
-
-	modules, err := iacspec.NormalizeModules(jsonReq.Modules, extractOpt)
-	if err != nil {
-		return nil, err
-	}
-
-	return &parsedUploadInput{
-		version: jsonReq.Version,
-		memo:    jsonReq.Memo,
-		modules: modules,
-	}, nil
+	u.tree = tree
+	return nil
 }
 
 // checkConflictsAndCleanHistory 校验目标版本是否已生效、仓库是否存在未超期上传中版本，
 // 并顺带清理历史 upload_failed 与超期 uploading 残留以支持原版本号重传。
-func (svc *service) checkConflictsAndCleanHistory(kt *kit.Kit, repositoryID, version string,
-	cfg cc.IacSpecConfig) error {
-
-	specs, err := svc.listRepoSpecs(kt, repositoryID)
+func (u *specUploader) checkConflictsAndCleanHistory(kt *kit.Kit) error {
+	specs, err := u.listRepoSpecs(kt)
 	if err != nil {
 		return err
 	}
 
-	cutoff := time.Now().Add(-time.Duration(cfg.UploadingExpireSec) * time.Second)
+	cutoff := time.Now().Add(-time.Duration(u.cfg.UploadingExpireSec) * time.Second)
 	toClean := make([]*coreiac.IacSpec, 0)
 	for i := range specs {
 		sp := &specs[i]
 		switch sp.Status {
 		case enumor.IacSpecStatusUploaded:
-			if sp.Version == version {
-				return errf.Newf(errf.RecordDuplicated, "spec version %q already uploaded", version)
+			if sp.Version == u.payload.version {
+				return errf.Newf(errf.RecordDuplicated, "spec version %q already uploaded", u.payload.version)
 			}
 		case enumor.IacSpecStatusUploading:
 			if !isSpecExpired(sp, cutoff) {
 				return errf.Newf(errf.Aborted, "repository %s already has an active uploading spec %q",
-					repositoryID, sp.Version)
+					u.repositoryID, sp.Version)
 			}
 			toClean = append(toClean, sp)
 		case enumor.IacSpecStatusUploadFailed:
@@ -270,29 +187,27 @@ func (svc *service) checkConflictsAndCleanHistory(kt *kit.Kit, repositoryID, ver
 		}
 	}
 
-	// 兜底清理历史失败与超期残留记录（若包含同版本号，清理后可安全沿用原版本号重传）。
 	for _, sp := range toClean {
-		if err := CleanupSingleSpecResidue(kt, svc.client, sp); err != nil {
+		if err := u.cleaner.CleanSingle(kt, sp); err != nil {
 			logs.Errorf("cleanup history spec residue before upload failed, err: %v, spec_id: %s, rid: %s",
 				err, sp.ID, kt.Rid)
 			return preserveErrCode(err)
 		}
 	}
-
 	return nil
 }
 
 // listRepoSpecs 分页拉取目标仓库下的全部 iac_spec 记录。
-func (svc *service) listRepoSpecs(kt *kit.Kit, repositoryID string) ([]coreiac.IacSpec, error) {
+func (u *specUploader) listRepoSpecs(kt *kit.Kit) ([]coreiac.IacSpec, error) {
 	result := make([]coreiac.IacSpec, 0)
 	var start uint32
 	for {
-		res, err := svc.client.DataService().Global.IacSpec.List(kt, &dataiac.IacSpecListReq{
-			Filter: tools.EqualExpression("repository_id", repositoryID),
+		res, err := u.svc.client.DataService().Global.IacSpec.List(kt, &dataiac.IacSpecListReq{
+			Filter: tools.EqualExpression("repository_id", u.repositoryID),
 			Page:   &core.BasePage{Start: start, Limit: core.DefaultMaxPageLimit},
 		})
 		if err != nil {
-			logs.Errorf("list repo specs failed, err: %v, repository_id: %s, rid: %s", err, repositoryID, kt.Rid)
+			logs.Errorf("list repo specs failed, err: %v, repository_id: %s, rid: %s", err, u.repositoryID, kt.Rid)
 			return nil, preserveErrCode(err)
 		}
 		if res == nil || len(res.Details) == 0 {
@@ -307,46 +222,57 @@ func (svc *service) listRepoSpecs(kt *kit.Kit, repositoryID string) ([]coreiac.I
 	return result, nil
 }
 
-// createUploadingSpec 创建 status="uploading" 的版本占位记录并返回生成的 spec_id。
-func (svc *service) createUploadingSpec(kt *kit.Kit, bkBizID int64, repositoryID, version string,
-	memo *string) (string, error) {
-
-	res, err := svc.client.DataService().Global.IacSpec.BatchCreate(kt, &dataiac.IacSpecBatchCreateReq{
+// reserveUploadingSpec 创建 status="uploading" 的版本占位记录并记录生成的 spec_id。
+func (u *specUploader) reserveUploadingSpec(kt *kit.Kit) error {
+	res, err := u.svc.client.DataService().Global.IacSpec.BatchCreate(kt, &dataiac.IacSpecBatchCreateReq{
 		Items: []dataiac.IacSpecCreateField{{
-			BkBizID:      bkBizID,
-			RepositoryID: repositoryID,
-			Version:      version,
+			BkBizID:      u.bkBizID,
+			RepositoryID: u.repositoryID,
+			Version:      u.payload.version,
 			Status:       enumor.IacSpecStatusUploading,
-			Memo:         memo,
+			Memo:         u.payload.memo,
 		}},
 	})
 	if err != nil {
 		logs.Errorf("create uploading iac spec failed, err: %v, repository_id: %s, version: %s, rid: %s",
-			err, repositoryID, version, kt.Rid)
-		return "", preserveErrCode(err)
+			err, u.repositoryID, u.payload.version, kt.Rid)
+		return preserveErrCode(err)
 	}
 	if res == nil || len(res.IDs) == 0 {
-		return "", errf.New(errf.Aborted, "create uploading iac spec returned empty id")
+		return errf.New(errf.Aborted, "create uploading iac spec returned empty id")
 	}
-	return res.IDs[0], nil
+	u.specID = res.IDs[0]
+	return nil
 }
 
-// writeSpecTreeWithTimeout 在 uploadWriteTimeoutSec 硬超时保护下完成二次并发检查、
-// 自顶向下按层分批写入节点以及目录节点 children_node_ids 回填。
-func (svc *service) writeSpecTreeWithTimeout(kt *kit.Kit, repositoryID, specID string, tree *iacspec.NodeTree,
-	cfg cc.IacSpecConfig) error {
-
-	writeCtx, cancel := context.WithTimeout(kt.Ctx, time.Duration(cfg.UploadWriteTimeoutSec)*time.Second)
+// writeTreeWithTimeout 在 uploadWriteTimeoutSec 硬超时保护下完成二次并发检查、
+// 自顶向下按层写入节点以及目录节点 children_node_ids 回填。
+func (u *specUploader) writeTreeWithTimeout(kt *kit.Kit) error {
+	writeCtx, cancel := context.WithTimeout(kt.Ctx, time.Duration(u.cfg.UploadWriteTimeoutSec)*time.Second)
 	defer cancel()
 
 	writeKit := kt.NewSubKit()
 	writeKit.Ctx = writeCtx
 
-	// 1. 写节点前二次检查仓库内是否存在其他未超期的 uploading 记录，防止不同版本号并发竞争。
-	cutoff := time.Now().Add(-time.Duration(cfg.UploadingExpireSec) * time.Second)
-	uploadingRes, err := svc.client.DataService().Global.IacSpec.List(writeKit, &dataiac.IacSpecListReq{
+	// 写库前二次确认无其他活跃 uploading 记录，防止不同版本号并发竞争。
+	if err := u.checkConcurrentUploading(writeKit); err != nil {
+		return err
+	}
+
+	// 自顶向下按层写入节点，全部落库后再回填目录节点的 children_node_ids。
+	nodeIDByPath, err := u.writeNodesByLevel(writeKit)
+	if err != nil {
+		return err
+	}
+	return u.backfillDirChildren(writeKit, nodeIDByPath)
+}
+
+// checkConcurrentUploading 检查仓库内是否存在除本次 specID 外的其他未超期 uploading 记录。
+func (u *specUploader) checkConcurrentUploading(writeKit *kit.Kit) error {
+	cutoff := time.Now().Add(-time.Duration(u.cfg.UploadingExpireSec) * time.Second)
+	uploadingRes, err := u.svc.client.DataService().Global.IacSpec.List(writeKit, &dataiac.IacSpecListReq{
 		Filter: tools.ExpressionAnd(
-			tools.RuleEqual("repository_id", repositoryID),
+			tools.RuleEqual("repository_id", u.repositoryID),
 			tools.RuleEqual("status", enumor.IacSpecStatusUploading),
 		),
 		Page: &core.BasePage{Start: 0, Limit: core.DefaultMaxPageLimit},
@@ -354,82 +280,97 @@ func (svc *service) writeSpecTreeWithTimeout(kt *kit.Kit, repositoryID, specID s
 	if err != nil {
 		return preserveErrCode(err)
 	}
-	if uploadingRes != nil {
-		for i := range uploadingRes.Details {
-			sp := &uploadingRes.Details[i]
-			if sp.ID != specID && !isSpecExpired(sp, cutoff) {
-				return errf.Newf(errf.Aborted, "concurrent uploading spec %q detected in repository %s",
-					sp.Version, repositoryID)
-			}
+	if uploadingRes == nil {
+		return nil
+	}
+	for i := range uploadingRes.Details {
+		sp := &uploadingRes.Details[i]
+		if sp.ID != u.specID && !isSpecExpired(sp, cutoff) {
+			return errf.Newf(errf.Aborted, "concurrent uploading spec %q detected in repository %s",
+				sp.Version, u.repositoryID)
 		}
 	}
+	return nil
+}
 
-	// 2. 自顶向下按层分批创建所有 dir 与 file 节点，记录逻辑路径到数据库主键 ID 的映射。
+// writeNodesByLevel 自顶向下按层分批创建所有 dir 与 file 节点，返回逻辑路径到数据库主键 ID 的映射。
+func (u *specUploader) writeNodesByLevel(writeKit *kit.Kit) (map[string]string, error) {
 	nodeIDByPath := make(map[string]string)
 	batchOpt := iacspec.BatchPlanOptions{
-		MaxBatchFiles: cfg.MaxBatchFiles,
-		MaxBatchBytes: cfg.MaxBatchBytes,
+		MaxBatchFiles: u.cfg.MaxBatchFiles,
+		MaxBatchBytes: u.cfg.MaxBatchBytes,
 	}
 	emptyChildren := types.JsonField("[]")
 
-	for level := range tree.Levels {
-		batches := tree.SplitLevelBatches(level, batchOpt)
+	for level := range u.tree.Levels {
+		batches := u.tree.SplitLevelBatches(level, batchOpt)
 		for _, batch := range batches {
-			if ctxErr := writeCtx.Err(); ctxErr != nil {
-				return errf.Newf(errf.Aborted, "upload spec write timed out or canceled: %v", ctxErr)
+			if ctxErr := writeKit.Ctx.Err(); ctxErr != nil {
+				return nil, errf.Newf(errf.Aborted, "upload spec write timed out or canceled: %v", ctxErr)
 			}
 
-			items := make([]dataiac.IacSpecNodeCreateField, 0, len(batch))
-			for _, n := range batch {
-				parentID := ""
-				if n.ParentPath != "" {
-					parentID = nodeIDByPath[n.ParentPath]
-				}
-				field := dataiac.IacSpecNodeCreateField{
-					RepositoryID: repositoryID,
-					SpecID:       specID,
-					ParentID:     parentID,
-					Level:        n.Level,
-					NodeType:     n.NodeType,
-					NodeName:     n.NodeName,
-					FileSize:     n.FileSize,
-				}
-				if n.NodeType == enumor.IacSpecNodeTypeDir {
-					jf := emptyChildren
-					field.ChildrenNodeIDs = &jf
-				} else {
-					content := n.Content
-					field.Content = &content
-				}
-				items = append(items, field)
-			}
-
-			createRes, err := svc.client.DataService().Global.IacSpecNode.BatchCreate(writeKit,
+			items := buildSpecNodeCreateItems(u.repositoryID, u.specID, batch, nodeIDByPath, emptyChildren)
+			createRes, err := u.svc.client.DataService().Global.IacSpecNode.BatchCreate(writeKit,
 				&dataiac.IacSpecNodeBatchCreateReq{Items: items})
 			if err != nil {
 				logs.Errorf("batch create iac spec nodes failed, err: %v, spec_id: %s, level: %d, rid: %s",
-					err, specID, level, kt.Rid)
-				return preserveErrCode(err)
+					err, u.specID, level, writeKit.Rid)
+				return nil, preserveErrCode(err)
 			}
 			if createRes == nil || len(createRes.IDs) != len(batch) {
-				return errf.Newf(errf.Aborted, "batch create iac spec nodes id count mismatch at level %d", level)
+				return nil, errf.Newf(errf.Aborted,
+					"batch create iac spec nodes id count mismatch at level %d", level)
 			}
 			for i, n := range batch {
 				nodeIDByPath[n.Path] = createRes.IDs[i]
 			}
 		}
 	}
+	return nodeIDByPath, nil
+}
 
-	// 3. 所有节点落库完成后，仅针对目录节点（dir）分批回填 children_node_ids。
-	backfills, err := tree.BuildDirBackfills(nodeIDByPath)
+// buildSpecNodeCreateItems 将同层待写批次节点转换为 data-service 批量创建字段切片。
+func buildSpecNodeCreateItems(repositoryID, specID string, batch []*iacspec.TreeNode,
+	nodeIDByPath map[string]string, emptyChildren types.JsonField) []dataiac.IacSpecNodeCreateField {
+
+	items := make([]dataiac.IacSpecNodeCreateField, 0, len(batch))
+	for _, n := range batch {
+		parentID := ""
+		if n.ParentPath != "" {
+			parentID = nodeIDByPath[n.ParentPath]
+		}
+		field := dataiac.IacSpecNodeCreateField{
+			RepositoryID: repositoryID,
+			SpecID:       specID,
+			ParentID:     parentID,
+			Level:        n.Level,
+			NodeType:     n.NodeType,
+			NodeName:     n.NodeName,
+			FileSize:     n.FileSize,
+		}
+		if n.NodeType == enumor.IacSpecNodeTypeDir {
+			jf := emptyChildren
+			field.ChildrenNodeIDs = &jf
+		} else {
+			content := n.Content
+			field.Content = &content
+		}
+		items = append(items, field)
+	}
+	return items
+}
+
+// backfillDirChildren 在所有节点落库完成后，仅针对目录节点（dir）分批回填 children_node_ids。
+func (u *specUploader) backfillDirChildren(writeKit *kit.Kit, nodeIDByPath map[string]string) error {
+	backfills, err := u.tree.BuildDirBackfills(nodeIDByPath)
 	if err != nil {
 		return err
 	}
-	for start := 0; start < len(backfills); start += cfg.MaxBatchFiles {
-		if ctxErr := writeCtx.Err(); ctxErr != nil {
+	for start := 0; start < len(backfills); start += u.cfg.MaxBatchFiles {
+		if ctxErr := writeKit.Ctx.Err(); ctxErr != nil {
 			return errf.Newf(errf.Aborted, "upload spec dir backfill timed out or canceled: %v", ctxErr)
 		}
-		end := start + cfg.MaxBatchFiles
+		end := start + u.cfg.MaxBatchFiles
 		if end > len(backfills) {
 			end = len(backfills)
 		}
@@ -447,53 +388,49 @@ func (svc *service) writeSpecTreeWithTimeout(kt *kit.Kit, repositoryID, specID s
 			})
 		}
 
-		err := svc.client.DataService().Global.IacSpecNode.BatchUpdate(writeKit,
+		err := u.svc.client.DataService().Global.IacSpecNode.BatchUpdate(writeKit,
 			&dataiac.IacSpecNodeBatchUpdateReq{Items: updateItems})
 		if err != nil {
 			logs.Errorf("batch update iac spec dir children_node_ids failed, err: %v, spec_id: %s, rid: %s",
-				err, specID, kt.Rid)
+				err, u.specID, writeKit.Rid)
 			return preserveErrCode(err)
 		}
 	}
-
 	return nil
 }
 
-// activateUploadedSpec 生效前复查当前版本仍处于 uploading，随后按固定顺序执行两次单表更新：
-// 先将 iac_spec.status 更新为 uploaded，再将 iac_repository.latest_version 更新为本次 version。
-func (svc *service) activateUploadedSpec(kt *kit.Kit, bkBizID int64, repositoryID, specID, version string) error {
-	sp, err := svc.getBizSpec(kt, bkBizID, specID)
+// activate 生效前复查当前版本仍处于 uploading，再按顺序更新 iac_spec.status=uploaded 与 iac_repository.latest_version。
+func (u *specUploader) activate(kt *kit.Kit) error {
+	sp, err := u.svc.getBizSpec(kt, u.bkBizID, u.specID)
 	if err != nil {
 		return err
 	}
 	if sp.Status != enumor.IacSpecStatusUploading {
 		return errf.Newf(errf.Aborted, "iac spec %s status is %s, expected uploading before activation",
-			specID, sp.Status)
+			u.specID, sp.Status)
 	}
 
-	// 第一步：将 spec 状态由 uploading 切换为 uploaded。
-	err = svc.client.DataService().Global.IacSpec.BatchUpdate(kt, &dataiac.IacSpecBatchUpdateReq{
+	err = u.svc.client.DataService().Global.IacSpec.BatchUpdate(kt, &dataiac.IacSpecBatchUpdateReq{
 		Items: []dataiac.IacSpecUpdateField{{
-			ID:     specID,
+			ID:     u.specID,
 			Status: enumor.IacSpecStatusUploaded,
 		}},
 	})
 	if err != nil {
 		logs.Errorf("update iac spec status to uploaded failed, err: %v, spec_id: %s, rid: %s",
-			err, specID, kt.Rid)
+			err, u.specID, kt.Rid)
 		return preserveErrCode(err)
 	}
 
-	// 第二步：更新仓库 latest_version 指向已生效的新版本。
-	err = svc.client.DataService().Global.IacRepository.BatchUpdate(kt, &dataiac.IacRepositoryBatchUpdateReq{
+	err = u.svc.client.DataService().Global.IacRepository.BatchUpdate(kt, &dataiac.IacRepositoryBatchUpdateReq{
 		Items: []dataiac.IacRepositoryUpdateField{{
-			ID:            repositoryID,
-			LatestVersion: version,
+			ID:            u.repositoryID,
+			LatestVersion: u.payload.version,
 		}},
 	})
 	if err != nil {
 		logs.Errorf("update iac repository latest_version failed, err: %v, repository_id: %s, version: %s, rid: %s",
-			err, repositoryID, version, kt.Rid)
+			err, u.repositoryID, u.payload.version, kt.Rid)
 		return preserveErrCode(err)
 	}
 	return nil
