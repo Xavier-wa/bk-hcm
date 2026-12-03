@@ -91,7 +91,7 @@ func (svc *service) CreateRepository(cts *rest.Contexts) (any, error) {
 	if err != nil {
 		logs.Errorf("create iac repository via data-service failed, err: %v, bk_biz_id: %d, name: %s, rid: %s",
 			err, bkBizID, req.Name, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil || len(res.IDs) == 0 {
 		return nil, errf.New(errf.Aborted, "create iac repository returned empty id")
@@ -141,7 +141,7 @@ func (svc *service) UpdateRepository(cts *rest.Contexts) (any, error) {
 	if err != nil {
 		logs.Errorf("update iac repository via data-service failed, err: %v, id: %s, rid: %s",
 			err, repositoryID, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	return nil, nil
 }
@@ -171,7 +171,7 @@ func (svc *service) ListRepository(cts *rest.Contexts) (any, error) {
 	if err != nil {
 		logs.Errorf("list iac repository via data-service failed, err: %v, bk_biz_id: %d, rid: %s",
 			err, bkBizID, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 
 	if req.Page.Count {
@@ -236,7 +236,7 @@ func (svc *service) DeleteRepository(cts *rest.Contexts) (any, error) {
 	})
 	if err != nil {
 		logs.Errorf("delete iac repository failed, err: %v, id: %s, rid: %s", err, repositoryID, cts.Kit.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 
 	logs.Infof("delete iac repository success, id: %s, bk_biz_id: %d, rid: %s", repositoryID, bkBizID, cts.Kit.Rid)
@@ -252,7 +252,7 @@ func (svc *service) getBizRepository(kt *kit.Kit, bkBizID int64, repositoryID st
 	if err != nil {
 		logs.Errorf("get iac repository failed, err: %v, id: %s, bk_biz_id: %d, rid: %s",
 			err, repositoryID, bkBizID, kt.Rid)
-		return nil, preserveErrCode(err)
+		return nil, err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return nil, errf.Newf(errf.RecordNotFound, "iac repository %s not found", repositoryID)
@@ -278,7 +278,7 @@ func (svc *service) hasUnexpiredUploadingSpec(kt *kit.Kit, repositoryID string) 
 	if err != nil {
 		logs.Errorf("list uploading iac specs failed, err: %v, repository_id: %s, rid: %s",
 			err, repositoryID, kt.Rid)
-		return false, preserveErrCode(err)
+		return false, err
 	}
 	if res == nil || len(res.Details) == 0 {
 		return false, nil
@@ -331,7 +331,7 @@ func (svc *service) deleteAllRepoSpecNodes(kt *kit.Kit, repositoryID string) err
 		if err != nil {
 			logs.Errorf("list iac spec node ids for delete failed, err: %v, repository_id: %s, rid: %s",
 				err, repositoryID, kt.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 		if res == nil || len(res.Details) == 0 {
 			return nil
@@ -347,7 +347,7 @@ func (svc *service) deleteAllRepoSpecNodes(kt *kit.Kit, repositoryID string) err
 		if err != nil {
 			logs.Errorf("batch delete iac spec nodes failed, err: %v, repository_id: %s, count: %d, rid: %s",
 				err, repositoryID, len(ids), kt.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 		if len(res.Details) < constant.BatchOperationMaxLimit {
 			return nil
@@ -366,7 +366,7 @@ func (svc *service) deleteAllRepoSpecs(kt *kit.Kit, repositoryID string) error {
 		if err != nil {
 			logs.Errorf("list iac spec ids for delete failed, err: %v, repository_id: %s, rid: %s",
 				err, repositoryID, kt.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 		if res == nil || len(res.Details) == 0 {
 			return nil
@@ -382,21 +382,10 @@ func (svc *service) deleteAllRepoSpecs(kt *kit.Kit, repositoryID string) error {
 		if err != nil {
 			logs.Errorf("batch delete iac specs failed, err: %v, repository_id: %s, count: %d, rid: %s",
 				err, repositoryID, len(ids), kt.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 		if len(res.Details) < constant.BatchOperationMaxLimit {
 			return nil
 		}
 	}
-}
-
-// preserveErrCode 若错误已为带业务错误码的 errf.ErrorF 则原样返回，否则包装为 Aborted。
-func preserveErrCode(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := err.(*errf.ErrorF); ok {
-		return err
-	}
-	return errf.NewFromErr(errf.Aborted, err)
 }

@@ -7,6 +7,8 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at http://opensource.org/licenses/MIT
  * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
  * either express or implied. See the License for the
  * specific language governing permissions and limitations under the License.
  *
@@ -32,34 +34,24 @@ import (
 	"hcm/pkg/logs"
 )
 
-// residueCleaner 负责 IaC Spec 失败与超期残留数据（节点、暂存状态及主记录）的幂等回收。
-type residueCleaner struct {
+// specCleaner 负责 IaC Spec 失败与超期数据（节点、暂存状态及主记录）的幂等回收。
+type specCleaner struct {
 	client *client.ClientSet
 }
 
-// newResidueCleaner 创建残留清理器实例。
-func newResidueCleaner(cli *client.ClientSet) *residueCleaner {
-	return &residueCleaner{client: cli}
+// newSpecCleaner 创建 Spec 清理器实例。
+func newSpecCleaner(cli *client.ClientSet) *specCleaner {
+	return &specCleaner{client: cli}
 }
 
 // CleanExpiredAndFailedSpecs 扫描全量 upload_failed 与超期的 uploading 记录并幂等清理其残留数据。
 func CleanExpiredAndFailedSpecs(kt *kit.Kit, cli *client.ClientSet) error {
-	return newResidueCleaner(cli).CleanExpiredAndFailed(kt)
-}
-
-// CleanupSingleSpecResidue 清理单个失败或超期 Spec 版本的全部残留数据。
-func CleanupSingleSpecResidue(kt *kit.Kit, cli *client.ClientSet, sp *coreiac.IacSpec) error {
-	return newResidueCleaner(cli).CleanSingle(kt, sp)
-}
-
-// MarkFailedAndCleanArtifacts 用于上传写库中途失败/超时后的即时清理。
-func MarkFailedAndCleanArtifacts(kt *kit.Kit, cli *client.ClientSet, specID string) {
-	newResidueCleaner(cli).MarkFailedAndClean(kt, specID)
+	return newSpecCleaner(cli).CleanExpiredAndFailed(kt)
 }
 
 // CleanExpiredAndFailed 扫描全量 upload_failed 与超期 uploading 记录并逐条回收；
 // 单条失败记录 Warnf 后跳过，不影响其余记录清理。
-func (c *residueCleaner) CleanExpiredAndFailed(kt *kit.Kit) error {
+func (c *specCleaner) CleanExpiredAndFailed(kt *kit.Kit) error {
 	if c == nil || c.client == nil || c.client.DataService() == nil || c.client.DataService().Global == nil {
 		logs.Errorf("clean expired iac specs failed, data-service client is nil, rid: %s", kt.Rid)
 		return nil
@@ -96,7 +88,7 @@ func (c *residueCleaner) CleanExpiredAndFailed(kt *kit.Kit) error {
 
 // CleanSingle 清理单个失败或超期 Spec 版本的全部残留数据：
 // 先置 upload_failed 防竞争，再删除节点与暂存 iac_state（不触碰已生效状态），最后删除 iac_spec 主记录。
-func (c *residueCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
+func (c *specCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
 	if sp == nil || sp.ID == "" {
 		return nil
 	}
@@ -134,7 +126,7 @@ func (c *residueCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
 
 // MarkFailedAndClean 将本次 iac_spec 置为 upload_failed 并即时删除已写入的节点与暂存 iac_state，
 // 保留失败主记录供追溯或后续巡检回收。
-func (c *residueCleaner) MarkFailedAndClean(kt *kit.Kit, specID string) {
+func (c *specCleaner) MarkFailedAndClean(kt *kit.Kit, specID string) {
 	if specID == "" || c == nil || c.client == nil || c.client.DataService() == nil ||
 		c.client.DataService().Global == nil {
 		return
@@ -162,7 +154,7 @@ func (c *residueCleaner) MarkFailedAndClean(kt *kit.Kit, specID string) {
 }
 
 // listCandidates 分页查询全量处于 upload_failed 或 uploading 状态的 iac_spec 记录。
-func (c *residueCleaner) listCandidates(kt *kit.Kit) ([]coreiac.IacSpec, error) {
+func (c *specCleaner) listCandidates(kt *kit.Kit) ([]coreiac.IacSpec, error) {
 	expr := tools.ContainersExpression("status", []string{
 		string(enumor.IacSpecStatusUploadFailed),
 		string(enumor.IacSpecStatusUploading),
@@ -191,7 +183,7 @@ func (c *residueCleaner) listCandidates(kt *kit.Kit) ([]coreiac.IacSpec, error) 
 }
 
 // deleteNodesBySpecID 按批（每批最多 100 行）删除指定 spec_id 下的全部 iac_spec_node。
-func (c *residueCleaner) deleteNodesBySpecID(kt *kit.Kit, specID string) error {
+func (c *specCleaner) deleteNodesBySpecID(kt *kit.Kit, specID string) error {
 	for {
 		res, err := c.client.DataService().Global.IacSpecNode.List(kt, &dataiac.IacSpecNodeListReq{
 			Fields: []string{"id"},
@@ -226,7 +218,7 @@ func (c *residueCleaner) deleteNodesBySpecID(kt *kit.Kit, specID string) error {
 
 // deleteStagingStatesBySpecID 仅按 import_from_spec_id = spec_id 分批删除关联的暂存 iac_state，
 // 绝不删除 import_from_spec_id 为空的已生效受管状态。
-func (c *residueCleaner) deleteStagingStatesBySpecID(kt *kit.Kit, specID string) error {
+func (c *specCleaner) deleteStagingStatesBySpecID(kt *kit.Kit, specID string) error {
 	if specID == "" {
 		return nil
 	}

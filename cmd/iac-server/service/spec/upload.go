@@ -7,6 +7,8 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at http://opensource.org/licenses/MIT
  * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
  * either express or implied. See the License for the
  * specific language governing permissions and limitations under the License.
  *
@@ -44,13 +46,12 @@ import (
 // specUploader 封装单次 Spec 上传请求的上下文与阶段产物（每次请求独立创建，天然并发安全）。
 type specUploader struct {
 	svc     *service
-	cleaner *residueCleaner
+	cleaner *specCleaner
 	cfg     cc.IacSpecConfig
 
 	bkBizID      int64
 	repositoryID string
 	payload      *uploadPayload
-	inspectRes   *iacparser.InspectResult
 	tree         *iacspec.NodeTree
 	specID       string
 }
@@ -147,7 +148,6 @@ func (u *specUploader) prepare(kt *kit.Kit, req *http.Request) error {
 			err, u.repositoryID, payload.version, kt.Rid)
 		return errf.Newf(errf.InvalidParameter, "static inspection failed: %v", err)
 	}
-	u.inspectRes = inspectRes
 	logs.V(3).Infof("inspect iac spec success, repository_id: %s, version: %s, provider_bindings: %d, rid: %s",
 		u.repositoryID, payload.version, len(inspectRes.ProviderBindings), kt.Rid)
 
@@ -191,7 +191,7 @@ func (u *specUploader) checkConflictsAndCleanHistory(kt *kit.Kit) error {
 		if err := u.cleaner.CleanSingle(kt, sp); err != nil {
 			logs.Errorf("cleanup history spec residue before upload failed, err: %v, spec_id: %s, rid: %s",
 				err, sp.ID, kt.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 	}
 	return nil
@@ -208,7 +208,7 @@ func (u *specUploader) listRepoSpecs(kt *kit.Kit) ([]coreiac.IacSpec, error) {
 		})
 		if err != nil {
 			logs.Errorf("list repo specs failed, err: %v, repository_id: %s, rid: %s", err, u.repositoryID, kt.Rid)
-			return nil, preserveErrCode(err)
+			return nil, err
 		}
 		if res == nil || len(res.Details) == 0 {
 			break
@@ -236,7 +236,7 @@ func (u *specUploader) reserveUploadingSpec(kt *kit.Kit) error {
 	if err != nil {
 		logs.Errorf("create uploading iac spec failed, err: %v, repository_id: %s, version: %s, rid: %s",
 			err, u.repositoryID, u.payload.version, kt.Rid)
-		return preserveErrCode(err)
+		return err
 	}
 	if res == nil || len(res.IDs) == 0 {
 		return errf.New(errf.Aborted, "create uploading iac spec returned empty id")
@@ -278,7 +278,7 @@ func (u *specUploader) checkConcurrentUploading(writeKit *kit.Kit) error {
 		Page: &core.BasePage{Start: 0, Limit: core.DefaultMaxPageLimit},
 	})
 	if err != nil {
-		return preserveErrCode(err)
+		return err
 	}
 	if uploadingRes == nil {
 		return nil
@@ -315,7 +315,7 @@ func (u *specUploader) writeNodesByLevel(writeKit *kit.Kit) (map[string]string, 
 			if err != nil {
 				logs.Errorf("batch create iac spec nodes failed, err: %v, spec_id: %s, level: %d, rid: %s",
 					err, u.specID, level, writeKit.Rid)
-				return nil, preserveErrCode(err)
+				return nil, err
 			}
 			if createRes == nil || len(createRes.IDs) != len(batch) {
 				return nil, errf.Newf(errf.Aborted,
@@ -393,7 +393,7 @@ func (u *specUploader) backfillDirChildren(writeKit *kit.Kit, nodeIDByPath map[s
 		if err != nil {
 			logs.Errorf("batch update iac spec dir children_node_ids failed, err: %v, spec_id: %s, rid: %s",
 				err, u.specID, writeKit.Rid)
-			return preserveErrCode(err)
+			return err
 		}
 	}
 	return nil
@@ -419,7 +419,7 @@ func (u *specUploader) activate(kt *kit.Kit) error {
 	if err != nil {
 		logs.Errorf("update iac spec status to uploaded failed, err: %v, spec_id: %s, rid: %s",
 			err, u.specID, kt.Rid)
-		return preserveErrCode(err)
+		return err
 	}
 
 	err = u.svc.client.DataService().Global.IacRepository.BatchUpdate(kt, &dataiac.IacRepositoryBatchUpdateReq{
@@ -431,7 +431,7 @@ func (u *specUploader) activate(kt *kit.Kit) error {
 	if err != nil {
 		logs.Errorf("update iac repository latest_version failed, err: %v, repository_id: %s, version: %s, rid: %s",
 			err, u.repositoryID, u.payload.version, kt.Rid)
-		return preserveErrCode(err)
+		return err
 	}
 	return nil
 }
