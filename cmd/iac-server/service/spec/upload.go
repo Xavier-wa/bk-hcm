@@ -45,9 +45,8 @@ import (
 
 // specUploader 封装单次 Spec 上传请求的上下文与阶段产物（每次请求独立创建，天然并发安全）。
 type specUploader struct {
-	svc     *service
-	cleaner *specCleaner
-	cfg     cc.IacSpecConfig
+	svc *service
+	cfg cc.IacSpecConfig
 
 	bkBizID      int64
 	repositoryID string
@@ -60,11 +59,14 @@ type specUploader struct {
 func (svc *service) newUploader(bkBizID int64, repositoryID string) *specUploader {
 	return &specUploader{
 		svc:          svc,
-		cleaner:      svc.cleaner,
 		cfg:          cc.IacServer().IacSpec,
 		bkBizID:      bkBizID,
 		repositoryID: repositoryID,
 	}
+}
+
+func (u *specUploader) cleaner() *specCleaner {
+	return u.svc.cleaner
 }
 
 // UploadSpec 实现不可变 Spec 版本的双模式上传、一次 Inspect 静态预检与 Provider 绑定、
@@ -108,7 +110,7 @@ func (u *specUploader) Upload(kt *kit.Kit, req *http.Request) (*iacproto.UploadS
 	if err := u.writeTreeWithTimeout(kt); err != nil {
 		cleanupKit, cancelCleanup := newDetachedCleanupKit(kt)
 		defer cancelCleanup()
-		u.cleaner.MarkFailedAndClean(cleanupKit, u.specID)
+		u.cleaner().MarkFailedAndClean(cleanupKit, u.specID)
 		return nil, err
 	}
 
@@ -188,7 +190,7 @@ func (u *specUploader) checkConflictsAndCleanHistory(kt *kit.Kit) error {
 	}
 
 	for _, sp := range toClean {
-		if err := u.cleaner.CleanSingle(kt, sp); err != nil {
+		if err := u.cleaner().CleanSingle(kt, sp); err != nil {
 			logs.Errorf("cleanup history spec residue before upload failed, err: %v, spec_id: %s, rid: %s",
 				err, sp.ID, kt.Rid)
 			return err
