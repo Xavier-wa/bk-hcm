@@ -29,6 +29,7 @@ import (
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/dal/dao/tools"
 	"hcm/pkg/iac/iacspec"
+	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/rest"
 	"hcm/pkg/runtime/filter"
@@ -143,55 +144,80 @@ func (svc *service) ListSpecNodes(cts *rest.Contexts) (any, error) {
 			"iac spec %s status is %s, only uploaded spec can be browsed", specID, sp.Status)
 	}
 
+	// 有 node_ids 时单次精确点查，空 node_ids 时分页拉取整层节点。
 	var nodes []coreiac.IacSpecNode
 	if len(req.NodeIDs) > 0 {
-		// 非空 node_ids 时单次精确点查。
-		res, listErr := svc.client.DataService().Global.IacSpecNode.List(cts.Kit, &dataiac.IacSpecNodeListReq{
+		nodes, err = svc.listSpecNodesByIDs(cts.Kit, specID, *req.Level, req.NodeIDs)
+	} else {
+		nodes, err = svc.listSpecNodesByLevel(cts.Kit, specID, *req.Level)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	details, err := convertSpecNodeMetas(nodes)
+	if err != nil {
+		return nil, err
+	}
+
+	return &iacproto.ListSpecNodesResp{Details: details}, nil
+}
+
+// listSpecNodesByIDs 按 spec_id、层级与指定 node_ids 单次精确点查节点元数据（跳过 content）。
+func (svc *service) listSpecNodesByIDs(kt *kit.Kit, specID string, level int,
+	nodeIDs []string) ([]coreiac.IacSpecNode, error) {
+
+	res, err := svc.client.DataService().Global.IacSpecNode.List(kt, &dataiac.IacSpecNodeListReq{
+		Fields: specNodeMetaFields,
+		Filter: tools.ExpressionAnd(
+			tools.RuleEqual("spec_id", specID),
+			tools.RuleEqual("level", level),
+			tools.RuleIn("id", nodeIDs),
+		),
+		Page: &core.BasePage{Start: 0, Limit: uint(len(nodeIDs))},
+	})
+	if err != nil {
+		logs.Errorf("list iac spec nodes by ids failed, err: %v, spec_id: %s, rid: %s", err, specID, kt.Rid)
+		return nil, preserveErrCode(err)
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return res.Details, nil
+}
+
+// listSpecNodesByLevel 分页拉取指定 spec_id 下某一层级的全部节点元数据（跳过 content）。
+func (svc *service) listSpecNodesByLevel(kt *kit.Kit, specID string, level int) ([]coreiac.IacSpecNode, error) {
+	nodes := make([]coreiac.IacSpecNode, 0)
+	var start uint32
+	for {
+		res, err := svc.client.DataService().Global.IacSpecNode.List(kt, &dataiac.IacSpecNodeListReq{
 			Fields: specNodeMetaFields,
 			Filter: tools.ExpressionAnd(
 				tools.RuleEqual("spec_id", specID),
-				tools.RuleEqual("level", *req.Level),
-				tools.RuleIn("id", req.NodeIDs),
+				tools.RuleEqual("level", level),
 			),
-			Page: &core.BasePage{Start: 0, Limit: uint(len(req.NodeIDs))},
+			Page: &core.BasePage{Start: start, Limit: core.DefaultMaxPageLimit},
 		})
-		if listErr != nil {
-			logs.Errorf("list iac spec nodes by ids failed, err: %v, spec_id: %s, rid: %s",
-				listErr, specID, cts.Kit.Rid)
-			return nil, preserveErrCode(listErr)
+		if err != nil {
+			logs.Errorf("list iac spec nodes by level failed, err: %v, spec_id: %s, level: %d, rid: %s",
+				err, specID, level, kt.Rid)
+			return nil, preserveErrCode(err)
 		}
-		if res != nil {
-			nodes = res.Details
+		if res == nil || len(res.Details) == 0 {
+			break
 		}
-	} else {
-		// 空 node_ids 时循环分页拉取该层全部节点。
-		var start uint32
-		for {
-			res, listErr := svc.client.DataService().Global.IacSpecNode.List(cts.Kit, &dataiac.IacSpecNodeListReq{
-				Fields: specNodeMetaFields,
-				Filter: tools.ExpressionAnd(
-					tools.RuleEqual("spec_id", specID),
-					tools.RuleEqual("level", *req.Level),
-				),
-				Page: &core.BasePage{Start: start, Limit: core.DefaultMaxPageLimit},
-			})
-			if listErr != nil {
-				logs.Errorf("list iac spec nodes by level failed, err: %v, spec_id: %s, level: %d, rid: %s",
-					listErr, specID, *req.Level, cts.Kit.Rid)
-				return nil, preserveErrCode(listErr)
-			}
-			if res == nil || len(res.Details) == 0 {
-				break
-			}
-			nodes = append(nodes, res.Details...)
-			if uint(len(res.Details)) < core.DefaultMaxPageLimit {
-				break
-			}
-			start += uint32(core.DefaultMaxPageLimit)
+		nodes = append(nodes, res.Details...)
+		if uint(len(res.Details)) < core.DefaultMaxPageLimit {
+			break
 		}
+		start += uint32(core.DefaultMaxPageLimit)
 	}
+	return nodes, nil
+}
 
-	// 内存中统一按目录在前、文件在后、同类型按名称升序排列。
+// convertSpecNodeMetas 将节点统一按目录在前、文件在后、名称升序排列并转换为接口响应 DTO。
+func convertSpecNodeMetas(nodes []coreiac.IacSpecNode) ([]iacproto.SpecNodeMeta, error) {
 	iacspec.SortSpecNodes(nodes)
 
 	details := make([]iacproto.SpecNodeMeta, 0, len(nodes))
@@ -206,16 +232,15 @@ func (svc *service) ListSpecNodes(cts *rest.Contexts) (any, error) {
 			FileSize: n.FileSize,
 		}
 		if n.NodeType == enumor.IacSpecNodeTypeDir {
-			childIDs, parseErr := iacspec.ParseChildrenNodeIDs(n.ChildrenNodeIDs)
-			if parseErr != nil {
-				return nil, parseErr
+			childIDs, err := iacspec.ParseChildrenNodeIDs(n.ChildrenNodeIDs)
+			if err != nil {
+				return nil, err
 			}
 			metaItem.ChildrenNodeIDs = childIDs
 		}
 		details = append(details, metaItem)
 	}
-
-	return &iacproto.ListSpecNodesResp{Details: details}, nil
+	return details, nil
 }
 
 // GetSpecNodeFile 按节点主键点查单个已生效 Spec 的 .tf 文件正文，拒绝目录节点或跨版本节点访问。

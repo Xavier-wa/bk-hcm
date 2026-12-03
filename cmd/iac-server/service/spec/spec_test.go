@@ -41,6 +41,7 @@ import (
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	croncore "hcm/pkg/cron/core"
 	"hcm/pkg/iam/auth"
 	"hcm/pkg/iam/meta"
 	"hcm/pkg/kit"
@@ -118,6 +119,13 @@ func initDefaultIacRuntime() {
 	})
 }
 
+type stubCleanupTask struct{}
+
+func (stubCleanupTask) Name() string             { return string(enumor.CronTaskIacSpecCleanup) }
+func (stubCleanupTask) Next() (time.Time, error) { return time.Now().Add(time.Minute), nil }
+func (stubCleanupTask) Do(_ *kit.Kit) error      { return nil }
+func (stubCleanupTask) GetURL() string           { return "/iac_spec/cleanup" }
+
 func newTestSpecContainer(b *mockSpecBackend, allowedBiz map[int64]bool) *restful.Container {
 	initDefaultIacRuntime()
 	cli := client.NewClientSet(&memHTTPClient{handler: b.serveHTTP}, fakeDiscover{})
@@ -128,6 +136,9 @@ func newTestSpecContainer(b *mockSpecBackend, allowedBiz map[int64]bool) *restfu
 		WebService: ws,
 		ApiClient:  cli,
 		Authorizer: &stubAuthorizer{allowedBiz: allowedBiz},
+		Tasks: map[enumor.CronTask]croncore.Task{
+			enumor.CronTaskIacSpecCleanup: stubCleanupTask{},
+		},
 	})
 	return restful.NewContainer().Add(ws)
 }

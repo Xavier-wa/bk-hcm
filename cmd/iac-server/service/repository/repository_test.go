@@ -52,10 +52,10 @@ import (
 
 type fakeDiscover struct{}
 
-func (fakeDiscover) Discover(_ cc.Name) ([]string, error)               { return []string{"http://127.0.0.1"}, nil }
-func (fakeDiscover) Services() []cc.Name                                { return []cc.Name{cc.DataServiceName} }
-func (f fakeDiscover) ByLabels(_ []string) serviced.Discover            { return f }
-func (fakeDiscover) GetServiceAllNodeKeys(_ cc.Name) ([]string, error)  { return nil, nil }
+func (fakeDiscover) Discover(_ cc.Name) ([]string, error)              { return []string{"http://127.0.0.1"}, nil }
+func (fakeDiscover) Services() []cc.Name                               { return []cc.Name{cc.DataServiceName} }
+func (f fakeDiscover) ByLabels(_ []string) serviced.Discover           { return f }
+func (fakeDiscover) GetServiceAllNodeKeys(_ cc.Name) ([]string, error) { return nil, nil }
 
 type memHTTPClient struct{ handler http.HandlerFunc }
 
@@ -80,12 +80,12 @@ func (a *stubAuthorizer) AuthorizeWithPerm(_ *kit.Kit, resources ...meta.Resourc
 }
 
 type mockRepoBackend struct {
-	repos      map[string]coreiac.IacRepository
-	specs      map[string]coreiac.IacSpec
-	nodes      map[string]coreiac.IacSpecNode
-	states     []coreiac.IacState
-	nextID     int
-	deleteSeq  []string
+	repos     map[string]coreiac.IacRepository
+	specs     map[string]coreiac.IacSpec
+	nodes     map[string]coreiac.IacSpecNode
+	states    []coreiac.IacState
+	nextID    int
+	deleteSeq []string
 }
 
 func newMockRepoBackend() *mockRepoBackend {
@@ -349,7 +349,7 @@ func TestRepositoryDeleteProtectionAndCascade(t *testing.T) {
 	b.repos["repo-1"] = coreiac.IacRepository{ID: "repo-1", BkBizID: 213, Name: "stack-1"}
 	b.specs["spec-1"] = coreiac.IacSpec{
 		ID: "spec-1", BkBizID: 213, RepositoryID: "repo-1", Version: "v1",
-		Status: enumor.IacSpecStatusUploading,
+		Status:   enumor.IacSpecStatusUploading,
 		Revision: &core.Revision{UpdatedAt: time.Now().Format(time.RFC3339)},
 	}
 	b.nodes["node-1"] = coreiac.IacSpecNode{ID: "node-1", RepositoryID: "repo-1", SpecID: "spec-1"}
