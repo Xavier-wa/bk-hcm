@@ -38,6 +38,7 @@ type uploadPayload struct {
 	version string
 	memo    *string
 	modules map[string]map[string]string
+	tfstate []byte
 }
 
 // inputParser 定义 Spec 上传请求体的解析与安全过滤策略接口。
@@ -57,7 +58,7 @@ func selectInputParser(req *http.Request) inputParser {
 	return jsonInputParser{}
 }
 
-// multipartInputParser 解析 multipart/form-data（version、可选 memo、file 压缩包）并流式提取 .tf 文件。
+// multipartInputParser 解析 multipart/form-data（version、可选 memo、file 压缩包）并流式提取 .tf 与可选根目录 .tfstate。
 type multipartInputParser struct{}
 
 // Parse 解析并安全过滤 multipart 压缩包上传请求。
@@ -107,8 +108,9 @@ func (multipartInputParser) Parse(req *http.Request, cfg cc.IacSpecConfig) (*upl
 	extractOpt := iacspec.ExtractOptions{
 		MaxArchiveBytes:    cfg.MaxArchiveBytes,
 		MaxSingleFileBytes: cfg.MaxSingleFileBytes,
+		MaxTfstateBytes:    cfg.MaxTfstateBytes,
 	}
-	modules, err := iacspec.ExtractFromArchive(header.Filename, file, extractOpt)
+	extractRes, err := iacspec.ExtractSpecFromArchive(header.Filename, file, extractOpt)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +118,13 @@ func (multipartInputParser) Parse(req *http.Request, cfg cc.IacSpecConfig) (*upl
 	return &uploadPayload{
 		version: version,
 		memo:    memoPtr,
-		modules: modules,
+		modules: extractRes.Modules,
+		tfstate: extractRes.Tfstate,
 	}, nil
 }
 
-// jsonInputParser 解析 application/json 请求体并按与压缩包一致的规则规范化过滤 modules。
+// jsonInputParser 解析 application/json 请求体并按与压缩包一致的规则规范化过滤 modules，
+// 同时校验可选 tfstate 字段的体积上限。
 type jsonInputParser struct{}
 
 // Parse 解析并规范化过滤 JSON 模式上传请求。
@@ -144,19 +148,29 @@ func (jsonInputParser) Parse(req *http.Request, cfg cc.IacSpecConfig) (*uploadPa
 	if err := jsonReq.Validate(); err != nil {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
+	if err := jsonReq.ValidateTfstateSize(cfg.MaxTfstateBytes); err != nil {
+		return nil, errf.NewFromErr(errf.InvalidParameter, err)
+	}
 
 	extractOpt := iacspec.ExtractOptions{
 		MaxArchiveBytes:    cfg.MaxArchiveBytes,
 		MaxSingleFileBytes: cfg.MaxSingleFileBytes,
+		MaxTfstateBytes:    cfg.MaxTfstateBytes,
 	}
 	modules, err := iacspec.NormalizeModules(jsonReq.Modules, extractOpt)
 	if err != nil {
 		return nil, err
 	}
 
+	var tfstateBytes []byte
+	if jsonReq.HasTfstate() {
+		tfstateBytes = []byte(jsonReq.Tfstate)
+	}
+
 	return &uploadPayload{
 		version: jsonReq.Version,
 		memo:    jsonReq.Memo,
 		modules: modules,
+		tfstate: tfstateBytes,
 	}, nil
 }

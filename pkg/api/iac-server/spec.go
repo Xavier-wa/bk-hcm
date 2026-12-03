@@ -20,6 +20,8 @@
 package iacproto
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -42,6 +44,8 @@ type UploadSpecJSONReq struct {
 	Memo *string `json:"memo"`
 	// Modules 模块源码映射，key 为模块目录（如 "."、"./modules/net"），value 为文件名到 .tf 内容映射。
 	Modules map[string]map[string]string `json:"modules" validate:"required,min=1"`
+	// Tfstate 可选的初始导入 v4 terraform.tfstate JSON 对象，仅空状态仓库允许携带。
+	Tfstate json.RawMessage `json:"tfstate,omitempty"`
 }
 
 // Validate 校验 UploadSpecJSONReq。
@@ -52,7 +56,45 @@ func (req *UploadSpecJSONReq) Validate() error {
 	if err := ValidateSpecVersion(req.Version); err != nil {
 		return err
 	}
-	return ValidateSpecMemo(req.Memo)
+	if err := ValidateSpecMemo(req.Memo); err != nil {
+		return err
+	}
+	return req.validateTfstateFormat()
+}
+
+// HasTfstate 判断请求是否携带了非空且非 null 的 tfstate 载荷。
+func (req *UploadSpecJSONReq) HasTfstate() bool {
+	trimmed := bytes.TrimSpace(req.Tfstate)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// ValidateTfstateSize 校验可选 tfstate 载荷字节数不超过指定上限（maxBytes <= 0 时使用默认 32MB）。
+func (req *UploadSpecJSONReq) ValidateTfstateSize(maxBytes int64) error {
+	if !req.HasTfstate() {
+		return nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = constant.DefaultIacSpecMaxTfstateBytes
+	}
+	if int64(len(req.Tfstate)) > maxBytes {
+		return fmt.Errorf("tfstate size %d exceeds max limit %d", len(req.Tfstate), maxBytes)
+	}
+	return nil
+}
+
+// validateTfstateFormat 校验可选 tfstate 字段必须为合法 JSON 对象（不允许数组、字符串等非对象类型）。
+func (req *UploadSpecJSONReq) validateTfstateFormat() error {
+	if !req.HasTfstate() {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(req.Tfstate)
+	if !json.Valid(trimmed) {
+		return errors.New("tfstate must be valid json")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("tfstate must be a json object")
+	}
+	return nil
 }
 
 // ValidateSpecVersion 校验 Spec 版本号长度（1-64）及允许字符集（[A-Za-z0-9._-]）。

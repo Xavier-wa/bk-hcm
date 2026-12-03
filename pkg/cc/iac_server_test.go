@@ -44,6 +44,7 @@ func TestIacServerSettingTrySetDefaultAndValidate(t *testing.T) {
 	assert.Equal(t, uint(200), s.Service.Etcd.DialTimeoutMS)
 	assert.Equal(t, constant.DefaultIacSpecMaxArchiveBytes, s.IacSpec.MaxArchiveBytes)
 	assert.Equal(t, constant.DefaultIacSpecMaxSingleFileBytes, s.IacSpec.MaxSingleFileBytes)
+	assert.Equal(t, constant.DefaultIacSpecMaxTfstateBytes, s.IacSpec.MaxTfstateBytes)
 	assert.Equal(t, constant.DefaultIacSpecMaxBatchBytes, s.IacSpec.MaxBatchBytes)
 	assert.Equal(t, constant.DefaultIacSpecMaxBatchFiles, s.IacSpec.MaxBatchFiles)
 	assert.Equal(t, constant.DefaultIacSpecUploadWriteTimeoutSec, s.IacSpec.UploadWriteTimeoutSec)
@@ -77,6 +78,10 @@ func TestIacSpecConfigValidate(t *testing.T) {
 		{"zero maxSingleFileBytes", func(c *IacSpecConfig) { c.MaxSingleFileBytes = 0 }, "maxSingleFileBytes"},
 		{"single file exceeds archive", func(c *IacSpecConfig) { c.MaxSingleFileBytes = c.MaxArchiveBytes + 1 },
 			"maxSingleFileBytes"},
+		{"zero maxTfstateBytes", func(c *IacSpecConfig) { c.MaxTfstateBytes = 0 }, "maxTfstateBytes"},
+		{"negative maxTfstateBytes", func(c *IacSpecConfig) { c.MaxTfstateBytes = -1 }, "maxTfstateBytes"},
+		{"tfstate exceeds archive", func(c *IacSpecConfig) { c.MaxTfstateBytes = c.MaxArchiveBytes + 1 },
+			"maxTfstateBytes"},
 		{"zero maxBatchBytes", func(c *IacSpecConfig) { c.MaxBatchBytes = 0 }, "maxBatchBytes"},
 		{"zero maxBatchFiles", func(c *IacSpecConfig) { c.MaxBatchFiles = 0 }, "maxBatchFiles"},
 		{"maxBatchFiles exceeds limit", func(c *IacSpecConfig) {

@@ -1556,6 +1556,8 @@ type IacSpecConfig struct {
 	MaxArchiveBytes int64 `yaml:"maxArchiveBytes"`
 	// MaxSingleFileBytes 单个 .tf 文件体积上限（字节），默认 1MB。
 	MaxSingleFileBytes int64 `yaml:"maxSingleFileBytes"`
+	// MaxTfstateBytes 单份初始导入 .tfstate 体积上限（字节），默认 32MB。
+	MaxTfstateBytes int64 `yaml:"maxTfstateBytes"`
 	// MaxBatchBytes 节点单批写入字节上限（字节），默认 4MB。
 	MaxBatchBytes int64 `yaml:"maxBatchBytes"`
 	// MaxBatchFiles 节点单批写入行数上限，默认 100。
@@ -1575,6 +1577,9 @@ func (c *IacSpecConfig) trySetDefault() {
 	}
 	if c.MaxSingleFileBytes == 0 {
 		c.MaxSingleFileBytes = constant.DefaultIacSpecMaxSingleFileBytes
+	}
+	if c.MaxTfstateBytes == 0 {
+		c.MaxTfstateBytes = constant.DefaultIacSpecMaxTfstateBytes
 	}
 	if c.MaxBatchBytes == 0 {
 		c.MaxBatchBytes = constant.DefaultIacSpecMaxBatchBytes
@@ -1604,6 +1609,13 @@ func (c IacSpecConfig) validate() error {
 	if c.MaxSingleFileBytes > c.MaxArchiveBytes {
 		return fmt.Errorf("iacSpec.maxSingleFileBytes(%d) should not exceed maxArchiveBytes(%d)",
 			c.MaxSingleFileBytes, c.MaxArchiveBytes)
+	}
+	if c.MaxTfstateBytes <= 0 {
+		return fmt.Errorf("iacSpec.maxTfstateBytes should be greater than 0, but got %d", c.MaxTfstateBytes)
+	}
+	if c.MaxTfstateBytes > c.MaxArchiveBytes {
+		return fmt.Errorf("iacSpec.maxTfstateBytes(%d) should not exceed maxArchiveBytes(%d)",
+			c.MaxTfstateBytes, c.MaxArchiveBytes)
 	}
 	if c.MaxBatchBytes <= 0 {
 		return fmt.Errorf("iacSpec.maxBatchBytes should be greater than 0, but got %d", c.MaxBatchBytes)

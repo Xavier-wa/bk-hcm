@@ -41,6 +41,8 @@ type ExtractOptions struct {
 	MaxArchiveBytes int64
 	// MaxSingleFileBytes 单个 .tf 文件字节上限，未设置时取默认值 1MB。
 	MaxSingleFileBytes int64
+	// MaxTfstateBytes 单份根目录 terraform.tfstate 字节上限，未设置时取默认值 32MB。
+	MaxTfstateBytes int64
 }
 
 // withDefaults 返回填充默认体积上限后的 ExtractOptions 副本。
@@ -51,8 +53,28 @@ func (o ExtractOptions) withDefaults() ExtractOptions {
 	if o.MaxSingleFileBytes <= 0 {
 		o.MaxSingleFileBytes = constant.DefaultIacSpecMaxSingleFileBytes
 	}
+	if o.MaxTfstateBytes <= 0 {
+		o.MaxTfstateBytes = constant.DefaultIacSpecMaxTfstateBytes
+	}
 	return o
 }
+
+// ArchiveExtractResult 汇总压缩包流式提取后的有效 .tf 模块映射及可选的根目录 terraform.tfstate 原文。
+type ArchiveExtractResult struct {
+	// Modules 规范化后的模块源码映射（根为 "."，子目录为 "./<dir>"），不包含任何 .tfstate 文件。
+	Modules map[string]map[string]string
+	// Tfstate 剥离单层外包目录后位于根目录的 terraform.tfstate 原文；未携带时为 nil。
+	Tfstate []byte
+}
+
+// pathClass 表示单个路径经安全与白名单规则分类后的处理方式。
+type pathClass uint8
+
+const (
+	pathClassIgnore pathClass = iota
+	pathClassTF
+	pathClassTfstateCandidate
+)
 
 // extractedFile 表示从压缩包中初步提取出的单个候选 .tf 文件。
 type extractedFile struct {
@@ -62,9 +84,31 @@ type extractedFile struct {
 	content string
 }
 
+// extractedTfstate 表示压缩包流式遍历期间暂存的候选 terraform.tfstate 条目。
+type extractedTfstate struct {
+	rawPath string
+	relPath string
+	content []byte
+}
+
 // ExtractFromArchive 流式解析 .zip 或 .tar.gz/.tgz 压缩包并按安全与白名单规则过滤，
 // 最终返回规范化的模块源码映射（根目录 key 为 "."，子目录 key 为 "./modules/net"）。
 func ExtractFromArchive(filename string, reader io.Reader, opt ExtractOptions) (map[string]map[string]string, error) {
+	res, err := ExtractSpecFromArchive(filename, reader, opt)
+	if err != nil {
+		return nil, err
+	}
+	return res.Modules, nil
+}
+
+// ExtractSpecFromArchive 流式解析压缩包，提取有效 .tf 模块源码与可选的根目录 terraform.tfstate 原文。
+//
+// 处理流程：
+//  1. 单遍流式解压：普通 .tf 按 MaxSingleFileBytes 限流提取，备份与锁文件静默跳过，
+//     非 terraform.tfstate 命名的 *.tfstate 或深度超过 2 层的路径直接报错拦截；
+//  2. 遍历结束后根据顶层布局剥离最多一层唯一外包目录；
+//  3. 仅当剥离后的候选状态路径恰好为根目录 "terraform.tfstate" 时提取为 Tfstate，子目录一律拒绝。
+func ExtractSpecFromArchive(filename string, reader io.Reader, opt ExtractOptions) (*ArchiveExtractResult, error) {
 	if reader == nil {
 		return nil, errf.New(errf.InvalidParameter, "archive reader is nil")
 	}
@@ -86,7 +130,22 @@ func ExtractFromArchive(filename string, reader io.Reader, opt ExtractOptions) (
 		return nil, err
 	}
 
-	return assembleModules(state.strippedFiles())
+	// 1. 剥离单层外包目录后校验候选 terraform.tfstate 必须位于工程根目录。
+	tfstate, err := state.resolveTfstate()
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. 组装有效 .tf 模块映射，确保 terraform.tfstate 原文绝不进入 Modules。
+	modules, err := assembleModules(state.strippedFiles())
+	if err != nil {
+		return nil, err
+	}
+
+	return &ArchiveExtractResult{
+		Modules: modules,
+		Tfstate: tfstate,
+	}, nil
 }
 
 // NormalizeModules 对 JSON 上传模式的 modules 映射执行与压缩包模式一致的安全校验与过滤，
@@ -117,16 +176,16 @@ func NormalizeModules(rawModules map[string]map[string]string,
 				relPath = cleanDir + "/" + rawName
 			}
 
-			// 执行路径段安全校验、忽略项过滤与禁止文件拦截。
+			// 执行路径段安全校验、忽略项过滤与禁止文件拦截（JSON 模式 modules 内禁止传入任何 *.tfstate）。
 			segs, err := splitAndValidateRelPath(relPath)
 			if err != nil {
 				return nil, err
 			}
-			keep, err := classifyPath(relPath, segs)
+			cls, err := classifyPath(relPath, segs, false)
 			if err != nil {
 				return nil, err
 			}
-			if !keep {
+			if cls != pathClassTF {
 				continue
 			}
 
@@ -152,11 +211,12 @@ func NormalizeModules(rawModules map[string]map[string]string,
 	return assembleModules(files)
 }
 
-// archiveExtractState 维护压缩包流式遍历期间的已提取文件、累计解压字节与顶层布局状态。
+// archiveExtractState 维护压缩包流式遍历期间的已提取文件、候选状态文件、累计解压字节与顶层布局状态。
 type archiveExtractState struct {
-	files          []extractedFile
-	totalExtracted int64
-	opt            ExtractOptions
+	files             []extractedFile
+	tfstateCandidates []extractedTfstate
+	totalExtracted    int64
+	opt               ExtractOptions
 	// hasRootFile 表示压缩包根目录是否存在任意非忽略文件（含非 .tf 文件，如 README.md、terraform.tfvars）。
 	hasRootFile bool
 	// topDirs 记录压缩包顶层出现过的非忽略目录名集合。
@@ -321,12 +381,12 @@ func (s *archiveExtractState) appendAllowedSpecFile(name string, open func() (io
 	// 2. 在非 .tf 文件被白名单跳过之前记录顶层非忽略条目，避免漏算 README.md、docs/ 等同级文件或目录。
 	s.recordTopLevelFile(segs)
 
-	// 3. 按忽略目录、禁止文件和允许后缀决定是否保留。未保留时不调用 open。
-	keep, err := classifyPath(name, segs)
+	// 3. 按忽略目录、禁止文件、候选 terraform.tfstate 与允许后缀决定处理方式。未保留时不调用 open。
+	cls, err := classifyPath(name, segs, true)
 	if err != nil {
 		return err
 	}
-	if !keep {
+	if cls == pathClassIgnore {
 		return nil
 	}
 
@@ -337,12 +397,17 @@ func (s *archiveExtractState) appendAllowedSpecFile(name string, open func() (io
 	}
 	defer func() { _ = rc.Close() }()
 
-	// 5. 读取正文，并用多读的 1 字节判断单个文件是否超过上限。
-	data, readErr := readAllWithLimit(rc, s.opt.MaxSingleFileBytes)
+	// 5. 按文件类型采用各自的体积上限（.tf 使用 MaxSingleFileBytes，terraform.tfstate 使用 MaxTfstateBytes）。
+	limit := s.opt.MaxSingleFileBytes
+	limitLabel := "max single file size"
+	if cls == pathClassTfstateCandidate {
+		limit = s.opt.MaxTfstateBytes
+		limitLabel = "max tfstate size"
+	}
+	data, readErr := readAllWithLimit(rc, limit)
 	if readErr != nil {
 		if errors.Is(readErr, errSizeLimitExceeded) {
-			return errf.Newf(errf.InvalidParameter, "file %q exceeds max single file size %d",
-				name, s.opt.MaxSingleFileBytes)
+			return errf.Newf(errf.InvalidParameter, "file %q exceeds %s %d", name, limitLabel, limit)
 		}
 		return errf.Newf(errf.InvalidParameter, "read archive entry %q failed: %v", name, readErr)
 	}
@@ -353,9 +418,19 @@ func (s *archiveExtractState) appendAllowedSpecFile(name string, open func() (io
 		return errf.Newf(errf.InvalidParameter,
 			"extracted content size exceeds max archive limit %d", s.opt.MaxArchiveBytes)
 	}
-	// 7. 用规范化后的相对路径和正文加入结果列表。
+
+	// 7. 分流存储：候选 terraform.tfstate 暂存等待剥离单层外包目录后终审，.tf 加入源码列表。
+	relPath := strings.Join(segs, "/")
+	if cls == pathClassTfstateCandidate {
+		s.tfstateCandidates = append(s.tfstateCandidates, extractedTfstate{
+			rawPath: name,
+			relPath: relPath,
+			content: data,
+		})
+		return nil
+	}
 	s.files = append(s.files, extractedFile{
-		relPath: strings.Join(segs, "/"),
+		relPath: relPath,
 		content: string(data),
 	})
 	return nil
@@ -452,34 +527,106 @@ func splitAndValidateRelPath(rawPath string) ([]string, error) {
 	return segs, nil
 }
 
-// classifyPath 根据安全规则与白名单判断文件是否保留：
-//   - 命中静默忽略目录返回 (false, nil)；
-//   - 命中禁止文件类型（.tf.json、override.tf、*_override.tf）返回错误；
-//   - 其余命中允许后缀的配置文件返回 (true, nil)，其他文件静默跳过返回 (false, nil)。
-func classifyPath(rawPath string, segs []string) (bool, error) {
+// classifyPath 根据安全规则与白名单判断文件类别：
+//   - 命中静默忽略目录或 Terraform 状态备份/锁文件返回 (pathClassIgnore, nil)；
+//   - 命中禁止文件类型（.tf.json、override.tf、*_override.tf）或非法 *.tfstate 返回错误；
+//   - 压缩包模式（allowRootTfstate=true）下深度 <= 2 的 terraform.tfstate 返回 pathClassTfstateCandidate，
+//     待扫完压缩包并剥离唯一外包目录后确认位于根目录；
+//   - 其余命中允许后缀的 .tf 文件返回 (pathClassTF, nil)，其他杂项文件静默跳过。
+func classifyPath(rawPath string, segs []string, allowRootTfstate bool) (pathClass, error) {
 	// 1. 任意祖先目录属于忽略目录（如 .git/.terraform/__MACOSX）则整棵子树静默跳过。
 	for i := 0; i < len(segs)-1; i++ {
 		if _, ignored := constant.IacSpecIgnoredDirs[segs[i]]; ignored {
-			return false, nil
+			return pathClassIgnore, nil
 		}
 	}
 
 	lowerName := strings.ToLower(segs[len(segs)-1])
 
-	// 2. 硬拦截禁止的 Terraform 覆盖文件与 JSON 格式配置。
+	// 2. 静默跳过 Terraform 自动生成的备份与锁文件，避免直接压缩工作目录时误触拦截。
+	if isIgnoredTfstateAuxFile(lowerName) {
+		return pathClassIgnore, nil
+	}
+
+	// 3. 硬拦截禁止的 Terraform 覆盖文件与 JSON 格式配置。
 	if strings.HasSuffix(lowerName, constant.IacSpecTFJSONFileSuffix) {
-		return false, errf.Newf(errf.InvalidParameter, ".tf.json file is not supported: %s", rawPath)
+		return pathClassIgnore, errf.Newf(errf.InvalidParameter, ".tf.json file is not supported: %s", rawPath)
 	}
 	if lowerName == constant.IacSpecOverrideFileName ||
 		strings.HasSuffix(lowerName, constant.IacSpecOverrideFileSuffix) {
-		return false, errf.Newf(errf.InvalidParameter, "override .tf file is not supported: %s", rawPath)
+		return pathClassIgnore, errf.Newf(errf.InvalidParameter, "override .tf file is not supported: %s", rawPath)
 	}
 
-	// 3. 仅保留允许后缀的配置文件，其他杂项文件静默跳过。
-	if !hasAllowedSpecSuffix(lowerName) {
-		return false, nil
+	// 4. 分流处理 *.tfstate：JSON modules 禁止携带；压缩包仅允许最多两层路径的 terraform.tfstate 进入候选。
+	if strings.HasSuffix(lowerName, constant.IacSpecTfstateFileSuffix) {
+		if !allowRootTfstate {
+			return pathClassIgnore, errf.Newf(errf.InvalidParameter,
+				".tfstate file %q is not allowed in modules, pass it via top-level tfstate field", rawPath)
+		}
+		if lowerName != constant.IacSpecTfstateFileName {
+			return pathClassIgnore, errf.Newf(errf.InvalidParameter,
+				"custom named .tfstate file is not supported: %s, only root terraform.tfstate is allowed", rawPath)
+		}
+		// 压缩包最多只剥离一层唯一外包目录，路径段数 > 2 时剥离后仍处于子目录，提前拒绝避免无谓读取。
+		if len(segs) > 2 {
+			return pathClassIgnore, errf.Newf(errf.InvalidParameter,
+				"subdirectory .tfstate file is not supported: %s, only root terraform.tfstate is allowed", rawPath)
+		}
+		return pathClassTfstateCandidate, nil
 	}
-	return true, nil
+
+	// 5. 仅保留允许后缀的配置文件，其他杂项文件静默跳过。
+	if !hasAllowedSpecSuffix(lowerName) {
+		return pathClassIgnore, nil
+	}
+	return pathClassTF, nil
+}
+
+// isIgnoredTfstateAuxFile 判断文件名是否为需要静默跳过的 Terraform 状态备份或锁文件。
+// 覆盖 terraform.tfstate.backup、*.tfstate.*.backup 以及 .terraform.tfstate.lock.info。
+func isIgnoredTfstateAuxFile(lowerName string) bool {
+	if lowerName == constant.IacSpecTfstateBackupFileName || lowerName == constant.IacSpecTfstateLockFileName {
+		return true
+	}
+	return strings.HasSuffix(lowerName, constant.IacSpecTfstateBackupSuffix) &&
+		strings.Contains(lowerName, constant.IacSpecTfstateFileSuffix+".")
+}
+
+// singleWrapperPrefix 返回需要剥离的唯一外层包装目录前缀（如 "demo/"）；不满足剥离条件时返回空串。
+func (s *archiveExtractState) singleWrapperPrefix() string {
+	if s == nil || s.hasRootFile || len(s.topDirs) != 1 {
+		return ""
+	}
+	for dir := range s.topDirs {
+		return dir + "/"
+	}
+	return ""
+}
+
+// resolveTfstate 在剥离唯一外层包装目录后校验候选状态文件，仅允许根目录存在至多一份 terraform.tfstate。
+func (s *archiveExtractState) resolveTfstate() ([]byte, error) {
+	if s == nil || len(s.tfstateCandidates) == 0 {
+		return nil, nil
+	}
+
+	prefix := s.singleWrapperPrefix()
+	var rootTfstate []byte
+	for _, cand := range s.tfstateCandidates {
+		effectivePath := cand.relPath
+		if prefix != "" {
+			effectivePath = strings.TrimPrefix(effectivePath, prefix)
+		}
+		if effectivePath != constant.IacSpecTfstateFileName {
+			return nil, errf.Newf(errf.InvalidParameter,
+				"subdirectory .tfstate file is not supported: %s, only root terraform.tfstate is allowed",
+				cand.rawPath)
+		}
+		if rootTfstate != nil {
+			return nil, errf.New(errf.InvalidParameter, "duplicate root terraform.tfstate found in archive")
+		}
+		rootTfstate = cand.content
+	}
+	return rootTfstate, nil
 }
 
 // hasAllowedSpecSuffix 判断文件名最后一段扩展名是否在允许入库的集合中。
@@ -499,15 +646,13 @@ func hasAllowedSpecSuffix(lowerName string) bool {
 // 注意：.git、.terraform、__MACOSX 等忽略目录不计入顶层目录统计；
 // JSON 上传模式已显式指定模块路径 key，不经过本逻辑。
 func (s *archiveExtractState) strippedFiles() []extractedFile {
-	if s == nil || len(s.files) == 0 || s.hasRootFile || len(s.topDirs) != 1 {
+	if s == nil || len(s.files) == 0 {
 		return s.files
 	}
-
-	var rootDir string
-	for dir := range s.topDirs {
-		rootDir = dir
+	prefix := s.singleWrapperPrefix()
+	if prefix == "" {
+		return s.files
 	}
-	prefix := rootDir + "/"
 	stripped := make([]extractedFile, len(s.files))
 	for i, f := range s.files {
 		stripped[i] = extractedFile{

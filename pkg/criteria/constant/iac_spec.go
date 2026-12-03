@@ -45,6 +45,8 @@ const (
 	DefaultIacSpecMaxArchiveBytes int64 = 200 * 1024 * 1024
 	// DefaultIacSpecMaxSingleFileBytes 单个 .tf 文件默认大小上限（1MB）。
 	DefaultIacSpecMaxSingleFileBytes int64 = 1 * 1024 * 1024
+	// DefaultIacSpecMaxTfstateBytes 单份初始导入 terraform.tfstate 默认大小上限（32MB）。
+	DefaultIacSpecMaxTfstateBytes int64 = 32 * 1024 * 1024
 	// DefaultIacSpecMaxBatchBytes 节点单批写入默认字节上限（4MB）。
 	DefaultIacSpecMaxBatchBytes int64 = 4 * 1024 * 1024
 	// DefaultIacSpecMaxBatchFiles 节点单批写入默认行数上限。
@@ -69,6 +71,16 @@ const (
 	IacSpecOverrideFileName = "override.tf"
 	// IacSpecOverrideFileSuffix 明确拒绝的带前缀覆盖配置文件后缀。
 	IacSpecOverrideFileSuffix = "_override.tf"
+	// IacSpecTfstateFileName 压缩包根目录允许提取的默认状态文件名。
+	IacSpecTfstateFileName = "terraform.tfstate"
+	// IacSpecTfstateFileSuffix Terraform 状态文件后缀。
+	IacSpecTfstateFileSuffix = ".tfstate"
+	// IacSpecTfstateBackupFileName Terraform 默认备份状态文件名（静默跳过）。
+	IacSpecTfstateBackupFileName = "terraform.tfstate.backup"
+	// IacSpecTfstateBackupSuffix Terraform 状态备份文件后缀（配合含 .tfstate. 的文件名静默跳过）。
+	IacSpecTfstateBackupSuffix = ".backup"
+	// IacSpecTfstateLockFileName Terraform 状态锁文件名（静默跳过）。
+	IacSpecTfstateLockFileName = ".terraform.tfstate.lock.info"
 	// IacSpecMultipartFormMaxMemory 是 ParseMultipartForm 的 maxMemory（32MB）。
 	// file 字段在该上限内保留在内存中，超出部分由标准库写入临时文件，解析结束后删除。
 	IacSpecMultipartFormMaxMemory int64 = 32 * 1024 * 1024

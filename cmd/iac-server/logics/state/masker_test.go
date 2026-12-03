@@ -274,4 +274,24 @@ func TestSchemaResolver_ResourceDataAndFailClosed(t *testing.T) {
 		"tencentcloud_vpc"); err == nil {
 		t.Fatal("expected error when hc-service GetSchema fails")
 	}
+
+	// 验证 ResolveProviderSchema 返回完整 ProviderSchema，且多 enabled 版本按 semver 选最新（1.10.0 > 1.2.0）。
+	multiRes := &dataplugin.IaCPluginListResult{
+		Details: []coreplugin.IaCPlugin{
+			{PluginName: "tcloud", PluginVersion: "1.2.0", State: enumor.IaCPluginStateEnabled},
+			{PluginName: "tcloud", PluginVersion: "1.10.0-rc1", State: enumor.IaCPluginStateEnabled},
+			{PluginName: "tcloud", PluginVersion: "1.10.0", State: enumor.IaCPluginStateEnabled},
+		},
+	}
+	latest := selectLatestEnabledPlugin(multiRes.Details)
+	if latest.PluginVersion != "1.10.0" {
+		t.Fatalf("expected latest version 1.10.0, got %s", latest.PluginVersion)
+	}
+	providerSchema, err := resolver.ResolveProviderSchema(kt, "tcloud")
+	if err != nil {
+		t.Fatalf("ResolveProviderSchema failed: %v", err)
+	}
+	if providerSchema == nil || providerSchema.ResourceSchemas["tencentcloud_vpc"] == nil {
+		t.Fatal("expected ResolveProviderSchema to return resource schemas")
+	}
 }

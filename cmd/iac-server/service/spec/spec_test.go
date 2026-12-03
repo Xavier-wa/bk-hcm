@@ -35,7 +35,9 @@ import (
 	"hcm/cmd/iac-server/service/capability"
 	"hcm/pkg/api/core"
 	coreiac "hcm/pkg/api/core/iac"
+	coreplugin "hcm/pkg/api/core/plugin"
 	dataiac "hcm/pkg/api/data-service/iac"
+	dataplugin "hcm/pkg/api/data-service/plugin"
 	"hcm/pkg/cc"
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/constant"
@@ -55,8 +57,10 @@ import (
 
 type fakeDiscover struct{}
 
-func (fakeDiscover) Discover(_ cc.Name) ([]string, error)              { return []string{"http://127.0.0.1"}, nil }
-func (fakeDiscover) Services() []cc.Name                               { return []cc.Name{cc.DataServiceName} }
+func (fakeDiscover) Discover(_ cc.Name) ([]string, error) { return []string{"http://127.0.0.1"}, nil }
+func (fakeDiscover) Services() []cc.Name {
+	return []cc.Name{cc.DataServiceName, cc.HCServiceName}
+}
 func (f fakeDiscover) ByLabels(_ []string) serviced.Discover           { return f }
 func (fakeDiscover) GetServiceAllNodeKeys(_ cc.Name) ([]string, error) { return nil, nil }
 
@@ -83,24 +87,35 @@ func (a *stubAuthorizer) AuthorizeWithPerm(_ *kit.Kit, resources ...meta.Resourc
 }
 
 type mockSpecBackend struct {
-	mu              sync.Mutex
-	repos           map[string]coreiac.IacRepository
-	specs           map[string]coreiac.IacSpec
-	nodes           map[string]coreiac.IacSpecNode
-	states          map[string]coreiac.IacState
-	nextID          int
-	failNodeAtCall  int
-	nodeCreateCalls int
-	updateSeq       []string
-	lastNodeFields  []string
+	mu                    sync.Mutex
+	repos                 map[string]coreiac.IacRepository
+	specs                 map[string]coreiac.IacSpec
+	nodes                 map[string]coreiac.IacSpecNode
+	states                map[string]coreiac.IacState
+	pluginInstances       map[string]coreplugin.IacPluginInstance
+	plugins               []coreplugin.IaCPlugin
+	pluginSchemas         map[string]*coreplugin.PluginSchema
+	nextID                int
+	failNodeAtCall        int
+	nodeCreateCalls       int
+	failStateCreateAtCall int
+	stateCreateCalls      int
+	failStateUpdateAtCall int
+	stateUpdateCalls      int
+	pluginInstListCalls   int
+	pluginSchemaGetCalls  int
+	updateSeq             []string
+	lastNodeFields        []string
 }
 
 func newMockSpecBackend() *mockSpecBackend {
 	return &mockSpecBackend{
-		repos:  make(map[string]coreiac.IacRepository),
-		specs:  make(map[string]coreiac.IacSpec),
-		nodes:  make(map[string]coreiac.IacSpecNode),
-		states: make(map[string]coreiac.IacState),
+		repos:           make(map[string]coreiac.IacRepository),
+		specs:           make(map[string]coreiac.IacSpec),
+		nodes:           make(map[string]coreiac.IacSpecNode),
+		states:          make(map[string]coreiac.IacState),
+		pluginInstances: make(map[string]coreplugin.IacPluginInstance),
+		pluginSchemas:   make(map[string]*coreplugin.PluginSchema),
 	}
 }
 
@@ -110,6 +125,7 @@ func initDefaultIacRuntime() {
 		IacSpec: cc.IacSpecConfig{
 			MaxArchiveBytes:       constant.DefaultIacSpecMaxArchiveBytes,
 			MaxSingleFileBytes:    constant.DefaultIacSpecMaxSingleFileBytes,
+			MaxTfstateBytes:       constant.DefaultIacSpecMaxTfstateBytes,
 			MaxBatchBytes:         constant.DefaultIacSpecMaxBatchBytes,
 			MaxBatchFiles:         constant.DefaultIacSpecMaxBatchFiles,
 			UploadWriteTimeoutSec: constant.DefaultIacSpecUploadWriteTimeoutSec,
@@ -362,6 +378,67 @@ func (b *mockSpecBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			"data": &dataiac.IacStateListResult{Count: uint64(len(matched)), Details: matched},
 		})
 
+	case strings.HasSuffix(r.URL.Path, "/iac_state/batch/create"):
+		b.stateCreateCalls++
+		if b.failStateCreateAtCall > 0 && b.stateCreateCalls == b.failStateCreateAtCall {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    errf.Aborted,
+				"message": "injected state create failure",
+			})
+			return
+		}
+		req := new(dataiac.IacStateBatchCreateReq)
+		_ = json.NewDecoder(r.Body).Decode(req)
+		ids := make([]string, 0, len(req.Items))
+		for _, item := range req.Items {
+			b.nextID++
+			id := fmt.Sprintf("state-%d", b.nextID)
+			curVal := item.Current
+			b.states[id] = coreiac.IacState{
+				ID:               id,
+				RepositoryID:     item.RepositoryID,
+				BlockID:          item.BlockID,
+				Kind:             item.Kind,
+				Current:          &curVal,
+				Deposed:          item.Deposed,
+				LastFlowID:       item.LastFlowID,
+				ImportFromSpecID: item.ImportFromSpecID,
+			}
+			ids = append(ids, id)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": errf.OK,
+			"data": &core.BatchCreateResult{IDs: ids},
+		})
+
+	case strings.HasSuffix(r.URL.Path, "/iac_state/batch/update"):
+		b.stateUpdateCalls++
+		if b.failStateUpdateAtCall > 0 && b.stateUpdateCalls == b.failStateUpdateAtCall {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    errf.Aborted,
+				"message": "injected state activate failure",
+			})
+			return
+		}
+		req := new(dataiac.IacStateBatchUpdateReq)
+		_ = json.NewDecoder(r.Body).Decode(req)
+		b.updateSeq = append(b.updateSeq, "state")
+		for _, item := range req.Items {
+			cur := b.states[item.ID]
+			if item.ImportFromSpecID != nil {
+				cur.ImportFromSpecID = *item.ImportFromSpecID
+			}
+			if item.Current != "" {
+				curVal := item.Current
+				cur.Current = &curVal
+			}
+			if item.Deposed != "" {
+				cur.Deposed = item.Deposed
+			}
+			b.states[item.ID] = cur
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": errf.OK})
+
 	case strings.HasSuffix(r.URL.Path, "/iac_state/batch"):
 		req := new(dataiac.IacStateBatchDeleteReq)
 		_ = json.NewDecoder(r.Body).Decode(req)
@@ -374,6 +451,57 @@ func (b *mockSpecBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": errf.OK})
+
+	case strings.HasSuffix(r.URL.Path, "/iac_plugin_instance/list"):
+		b.pluginInstListCalls++
+		req := new(dataplugin.IacPluginInstanceListReq)
+		_ = json.NewDecoder(r.Body).Decode(req)
+		matched := make([]coreplugin.IacPluginInstance, 0)
+		for _, inst := range b.pluginInstances {
+			if matchFilterValues(req.Filter, map[string]any{
+				"id":          inst.ID,
+				"plugin_name": inst.PluginName,
+			}) {
+				matched = append(matched, inst)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": errf.OK,
+			"data": &dataplugin.IacPluginInstanceListResult{Count: uint64(len(matched)), Details: matched},
+		})
+
+	case strings.HasSuffix(r.URL.Path, "/iac_plugins/list"):
+		req := new(core.ListReq)
+		_ = json.NewDecoder(r.Body).Decode(req)
+		matched := make([]coreplugin.IaCPlugin, 0)
+		for _, p := range b.plugins {
+			if matchFilterValues(req.Filter, map[string]any{
+				"plugin_name": p.PluginName,
+				"state":       string(p.State),
+			}) {
+				matched = append(matched, p)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": errf.OK,
+			"data": &dataplugin.IaCPluginListResult{Count: uint64(len(matched)), Details: matched},
+		})
+
+	case strings.HasSuffix(r.URL.Path, "/iac_plugins/schema"):
+		b.pluginSchemaGetCalls++
+		pluginName := r.URL.Query().Get("plugin")
+		schema, ok := b.pluginSchemas[pluginName]
+		if !ok || schema == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    errf.RecordNotFound,
+				"message": "schema not found",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": errf.OK,
+			"data": schema,
+		})
 	}
 }
 

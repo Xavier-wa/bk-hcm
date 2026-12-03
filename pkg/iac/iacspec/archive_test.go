@@ -365,4 +365,122 @@ func TestExtractNormalizeModules(t *testing.T) {
 	}, ExtractOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "override")
+
+	// JSON 模式 modules 内禁止传入任意 *.tfstate（须走顶层 tfstate 字段）。
+	_, err = NormalizeModules(map[string]map[string]string{
+		".": {
+			"main.tf":           `locals {}`,
+			"terraform.tfstate": `{"version":4,"resources":[]}`,
+		},
+	}, ExtractOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "top-level tfstate")
+}
+
+func TestExtractSpecFromArchiveWithTfstate(t *testing.T) {
+	tfstateJSON := `{"version":4,"resources":[]}`
+
+	t.Run("root terraform.tfstate extracted and aux files skipped", func(t *testing.T) {
+		entries := []testArchiveEntry{
+			{name: "main.tf", content: `locals { a = 1 }`},
+			{name: "terraform.tfstate", content: tfstateJSON},
+			{name: "terraform.tfstate.backup", content: `old-backup`},
+			{name: "terraform.tfstate.1700000000.backup", content: `ts-backup`},
+			{name: ".terraform.tfstate.lock.info", content: `lock-info`},
+		}
+		for _, format := range []string{"zip", "tar.gz"} {
+			var raw []byte
+			if format == "zip" {
+				raw = buildZipBytes(t, entries)
+			} else {
+				raw = buildTarGzBytes(t, entries)
+			}
+			res, err := ExtractSpecFromArchive("demo."+format, bytes.NewReader(raw), ExtractOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]map[string]string{
+				".": {"main.tf": `locals { a = 1 }`},
+			}, res.Modules)
+			assert.Equal(t, tfstateJSON, string(res.Tfstate))
+		}
+	})
+
+	t.Run("single wrapper dir stripped before resolving root terraform.tfstate", func(t *testing.T) {
+		entries := []testArchiveEntry{
+			{name: "demo/main.tf", content: `locals { a = 1 }`},
+			{name: "demo/terraform.tfstate", content: tfstateJSON},
+			{name: "demo/modules/net/vpc.tf", content: `locals { b = 2 }`},
+		}
+		raw := buildTarGzBytes(t, entries)
+		res, err := ExtractSpecFromArchive("demo.tar.gz", bytes.NewReader(raw), ExtractOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]map[string]string{
+			".":             {"main.tf": `locals { a = 1 }`},
+			"./modules/net": {"vpc.tf": `locals { b = 2 }`},
+		}, res.Modules)
+		assert.Equal(t, tfstateJSON, string(res.Tfstate))
+	})
+
+	rejectCases := []struct {
+		name    string
+		entries []testArchiveEntry
+		opt     ExtractOptions
+		keyword string
+	}{
+		{
+			name: "reject custom named tfstate",
+			entries: []testArchiveEntry{
+				{name: "main.tf", content: `locals {}`},
+				{name: "prod.tfstate", content: tfstateJSON},
+			},
+			keyword: "custom named .tfstate",
+		},
+		{
+			name: "reject subdirectory terraform.tfstate when root file exists",
+			entries: []testArchiveEntry{
+				{name: "main.tf", content: `locals {}`},
+				{name: "sub/terraform.tfstate", content: tfstateJSON},
+			},
+			keyword: "subdirectory .tfstate",
+		},
+		{
+			name: "reject deep subdirectory terraform.tfstate",
+			entries: []testArchiveEntry{
+				{name: "demo/main.tf", content: `locals {}`},
+				{name: "demo/modules/net/terraform.tfstate", content: tfstateJSON},
+			},
+			keyword: "subdirectory .tfstate",
+		},
+		{
+			name: "reject terraform.tfstate.d workspace state",
+			entries: []testArchiveEntry{
+				{name: "main.tf", content: `locals {}`},
+				{name: "terraform.tfstate.d/dev/terraform.tfstate", content: tfstateJSON},
+			},
+			keyword: "subdirectory .tfstate",
+		},
+		{
+			name: "reject tfstate exceeding MaxTfstateBytes",
+			entries: []testArchiveEntry{
+				{name: "main.tf", content: `locals {}`},
+				{name: "terraform.tfstate", content: strings.Repeat("x", 128)},
+			},
+			opt:     ExtractOptions{MaxTfstateBytes: 64, MaxArchiveBytes: 4096},
+			keyword: "max tfstate size",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("zip/"+tc.name, func(t *testing.T) {
+			raw := buildZipBytes(t, tc.entries)
+			_, err := ExtractSpecFromArchive("bad.zip", bytes.NewReader(raw), tc.opt)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.keyword)
+		})
+		t.Run("tar.gz/"+tc.name, func(t *testing.T) {
+			raw := buildTarGzBytes(t, tc.entries)
+			_, err := ExtractSpecFromArchive("bad.tar.gz", bytes.NewReader(raw), tc.opt)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.keyword)
+		})
+	}
 }

@@ -94,3 +94,32 @@ func (k IacStateKind) ToBlockKind() (BlockKind, bool) {
 		return "", false
 	}
 }
+
+// IacTfstateMode Terraform State v4 资源 mode。
+// enumeration values such as: managed/data
+type IacTfstateMode string
+
+const (
+	// IacTfstateModeManaged 受管资源，对应 IacStateKindResource。
+	IacTfstateModeManaged IacTfstateMode = "managed"
+	// IacTfstateModeData 数据源，对应 IacStateKindData。
+	IacTfstateModeData IacTfstateMode = "data"
+)
+
+// Validate 校验 Terraform State 资源 mode 是否合法。
+func (m IacTfstateMode) Validate() error {
+	_, err := m.ToStateKind()
+	return err
+}
+
+// ToStateKind 将 Terraform State mode 映射为平台受管实例类别。
+func (m IacTfstateMode) ToStateKind() (IacStateKind, error) {
+	switch m {
+	case IacTfstateModeManaged:
+		return IacStateKindResource, nil
+	case IacTfstateModeData:
+		return IacStateKindData, nil
+	default:
+		return "", fmt.Errorf("unsupported iac tfstate mode: %s", m)
+	}
+}

@@ -74,3 +74,32 @@ func TestIacStateKind_ToBlockKind(t *testing.T) {
 		t.Fatalf("expected (\"\", false), got (%q, %v)", kind, ok)
 	}
 }
+
+func TestIacTfstateMode_Validate(t *testing.T) {
+	valid := []IacTfstateMode{IacTfstateModeManaged, IacTfstateModeData}
+	for _, m := range valid {
+		if err := m.Validate(); err != nil {
+			t.Fatalf("expected %q to be valid, got err: %v", m, err)
+		}
+	}
+
+	if err := IacTfstateMode("unknown").Validate(); err == nil {
+		t.Fatal("expected invalid tfstate mode to fail validation")
+	}
+}
+
+func TestIacTfstateMode_ToStateKind(t *testing.T) {
+	kind, err := IacTfstateModeManaged.ToStateKind()
+	if err != nil || kind != IacStateKindResource {
+		t.Fatalf("managed mode kind = %q, err = %v", kind, err)
+	}
+
+	kind, err = IacTfstateModeData.ToStateKind()
+	if err != nil || kind != IacStateKindData {
+		t.Fatalf("data mode kind = %q, err = %v", kind, err)
+	}
+
+	if _, err = IacTfstateMode("unknown").ToStateKind(); err == nil {
+		t.Fatal("expected unknown mode to fail")
+	}
+}

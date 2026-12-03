@@ -89,6 +89,8 @@ type ProviderBinding struct {
 type InspectResult struct {
 	// ProviderBindings 全工程所有已遍历模块的 Provider 绑定映射表。
 	ProviderBindings map[ProviderBindingKey]ProviderBinding `json:"provider_bindings"`
+	// ImportTargets 全工程所有 import 块声明的目标资源地址列表（如 "tencentcloud_vpc.main"），已去重并按字典序排序。
+	ImportTargets []string `json:"import_targets,omitempty"`
 }
 
 // inspectExtraForbiddenFunctions 在 forbiddenFunctions 基础上补充拦截读文件哈希类宿主机函数。
@@ -111,31 +113,35 @@ func Inspect(req *InspectReq) (*InspectResult, error) {
 	}
 
 	exp := newExpander(req.Modules)
-	bindings, err := exp.inspectModule(constant.RootModuleKey, "", 0, nil)
+	bindings, importTargets, err := exp.inspectModule(constant.RootModuleKey, "", 0, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	return &InspectResult{ProviderBindings: bindings}, nil
+	return &InspectResult{
+		ProviderBindings: bindings,
+		ImportTargets:    dedupAndSortStrings(importTargets),
+	}, nil
 }
 
-// inspectModule 递归预检单个模块并返回该模块及其子模块的 ProviderBindings。
+// inspectModule 递归预检单个模块并返回该模块及其子模块的 ProviderBindings 与 ImportTargets。
 func (e *expander) inspectModule(sourcePath, modulePrefix string, depth int,
-	callStack []string) (map[ProviderBindingKey]ProviderBinding, error) {
+	callStack []string) (map[ProviderBindingKey]ProviderBinding, []string, error) {
 
 	if depth > constant.MaxModuleDepth {
-		return nil, fmt.Errorf("module recursion depth %d exceeds maximum limit of %d", depth, constant.MaxModuleDepth)
+		return nil, nil, fmt.Errorf("module recursion depth %d exceeds maximum limit of %d",
+			depth, constant.MaxModuleDepth)
 	}
 
 	rawMod, resolvedKey, err := e.getOrParseModule(sourcePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 检测模块循环引用（如 A -> B -> A）。
 	for _, seen := range callStack {
 		if seen == resolvedKey {
-			return nil, fmt.Errorf("circular module dependency detected: %s -> %s",
+			return nil, nil, fmt.Errorf("circular module dependency detected: %s -> %s",
 				strings.Join(callStack, " -> "), resolvedKey)
 		}
 	}
@@ -143,17 +149,23 @@ func (e *expander) inspectModule(sourcePath, modulePrefix string, depth int,
 
 	// 1. 静态扫描当前模块全部表达式中的禁用函数调用。
 	if err := checkModuleForbiddenFunctions(rawMod); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 2. 在同一次遍历中提取当前模块的 ProviderBindings。
 	fileSources := buildModuleFileSources(resolvedKey, e.modules[resolvedKey])
 	bindings, err := collectModuleProviderBindings(rawMod, fileSources, modulePrefix)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	// 3. 仅沿纯字符串字面量 source 递归检查本地子模块；非字面量 source 不展开也不报错。
+	// 3. 在同一次遍历中提取当前模块所有 import 块的目标资源地址，供 .tfstate 导入冲突校验使用。
+	importTargets, err := collectModuleImportTargets(rawMod, modulePrefix)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 4. 仅沿纯字符串字面量 source 递归检查本地子模块；非字面量 source 不展开也不报错。
 	for _, modBlk := range rawMod.modules {
 		srcAttr, ok := modBlk.Body.Attributes["source"]
 		if !ok {
@@ -166,23 +178,48 @@ func (e *expander) inspectModule(sourcePath, modulePrefix string, depth int,
 
 		childModPath, err := resolveInspectChildPath(resolvedKey, literalSource)
 		if err != nil {
-			return nil, fmt.Errorf("module %q invalid source %q: %w", modBlk.Labels[0], literalSource, err)
+			return nil, nil, fmt.Errorf("module %q invalid source %q: %w", modBlk.Labels[0], literalSource, err)
 		}
 		childPrefix := joinModulePrefix(modulePrefix, "module."+modBlk.Labels[0])
-		childBindings, err := e.inspectModule(childModPath, childPrefix, depth+1, nextStack)
+		childBindings, childImports, err := e.inspectModule(childModPath, childPrefix, depth+1, nextStack)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for k, v := range childBindings {
 			if _, dup := bindings[k]; dup {
-				return nil, fmt.Errorf("duplicate provider declaration for module=%q plugin=%q alias=%q",
+				return nil, nil, fmt.Errorf("duplicate provider declaration for module=%q plugin=%q alias=%q",
 					k.Module, k.Plugin, k.Alias)
 			}
 			bindings[k] = v
 		}
+		importTargets = append(importTargets, childImports...)
 	}
 
-	return bindings, nil
+	return bindings, importTargets, nil
+}
+
+// collectModuleImportTargets 提取模块内所有 import 块的 to 目标资源地址并拼上模块前缀。
+//
+// 举例：
+//   - 根模块 import { to = tencentcloud_vpc.main } -> "tencentcloud_vpc.main"
+//   - 子模块 module.net 内 import { to = tencentcloud_subnet.app } -> "module.net.tencentcloud_subnet.app"
+func collectModuleImportTargets(rawMod *rawModule, modulePrefix string) ([]string, error) {
+	if len(rawMod.imports) == 0 {
+		return nil, nil
+	}
+	targets := make([]string, 0, len(rawMod.imports))
+	for _, imp := range rawMod.imports {
+		toAttr, ok := imp.Body.Attributes["to"]
+		if !ok {
+			continue
+		}
+		typeName, resName, err := parseImportTarget(toAttr.Expr)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, joinModulePrefix(modulePrefix, typeName+"."+resName))
+	}
+	return targets, nil
 }
 
 // resolveInspectChildPath 基于当前模块路径解析子模块的相对 source 路径，拦截向上逃逸出根目录的路径。

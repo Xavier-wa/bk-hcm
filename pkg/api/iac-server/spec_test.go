@@ -20,6 +20,7 @@
 package iacproto
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,6 +42,36 @@ func TestUploadSpecJSONReqValidate(t *testing.T) {
 	assert.Error(t, (&UploadSpecJSONReq{Version: "v1", Memo: cvt.ValToPtr(strings.Repeat("x", 256)),
 		Modules: validModules}).Validate())
 	assert.Error(t, (&UploadSpecJSONReq{Version: "v1"}).Validate())
+
+	// 可选 tfstate：合法 JSON 对象与 null 放行，数组/字符串/非法 JSON 与超限体积拒绝。
+	validWithState := &UploadSpecJSONReq{
+		Version: "v1",
+		Modules: validModules,
+		Tfstate: json.RawMessage(`{"version":4,"resources":[]}`),
+	}
+	require.NoError(t, validWithState.Validate())
+	assert.True(t, validWithState.HasTfstate())
+	require.NoError(t, validWithState.ValidateTfstateSize(1024))
+	assert.Error(t, validWithState.ValidateTfstateSize(10))
+
+	nullState := &UploadSpecJSONReq{
+		Version: "v1",
+		Modules: validModules,
+		Tfstate: json.RawMessage(`null`),
+	}
+	require.NoError(t, nullState.Validate())
+	assert.False(t, nullState.HasTfstate())
+
+	assert.Error(t, (&UploadSpecJSONReq{
+		Version: "v1",
+		Modules: validModules,
+		Tfstate: json.RawMessage(`[1,2,3]`),
+	}).Validate())
+	assert.Error(t, (&UploadSpecJSONReq{
+		Version: "v1",
+		Modules: validModules,
+		Tfstate: json.RawMessage(`{invalid`),
+	}).Validate())
 }
 
 func TestListSpecAndNodesReqValidate(t *testing.T) {

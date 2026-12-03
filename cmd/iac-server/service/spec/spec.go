@@ -7,8 +7,6 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at http://opensource.org/licenses/MIT
  * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on
- * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
  * either express or implied. See the License for the
  * specific language governing permissions and limitations under the License.
  *
@@ -24,6 +22,7 @@ import (
 	"net/http"
 	"time"
 
+	logicstate "hcm/cmd/iac-server/logics/state"
 	"hcm/cmd/iac-server/service/capability"
 	"hcm/pkg/api/core"
 	coreiac "hcm/pkg/api/core/iac"
@@ -39,17 +38,24 @@ import (
 )
 
 type service struct {
-	client     *client.ClientSet
-	authorizer auth.Authorizer
-	cleaner    *specCleaner
+	client          *client.ClientSet
+	authorizer      auth.Authorizer
+	cleaner         *specCleaner
+	tfstateImporter *tfstateImporter
 }
 
 // InitService 初始化并注册业务视角 IaC Spec 上传、查询浏览、执行及内部清理触发路由。
 func InitService(cap *capability.Capability) {
+	cleaner := newSpecCleaner(cap.ApiClient)
+	resolver, err := logicstate.NewSchemaResolver(cap.ApiClient)
+	if err != nil {
+		logs.Warnf("init schema resolver in spec service failed, err: %v", err)
+	}
 	svc := &service{
-		client:     cap.ApiClient,
-		authorizer: cap.Authorizer,
-		cleaner:    newSpecCleaner(cap.ApiClient),
+		client:          cap.ApiClient,
+		authorizer:      cap.Authorizer,
+		cleaner:         cleaner,
+		tfstateImporter: newTfstateImporter(cap.ApiClient, resolver, cleaner),
 	}
 
 	h := rest.NewHandler()

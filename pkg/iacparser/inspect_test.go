@@ -252,3 +252,58 @@ provider "tencentcloud" {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "duplicate provider declaration")
 }
+
+func TestInspectImportTargetsCollectedAcrossModules(t *testing.T) {
+	res, err := Inspect(&InspectReq{
+		Modules: map[string]map[string][]byte{
+			".": {
+				"main.tf": []byte(`
+import {
+  to = tencentcloud_vpc.main
+  id = "vpc-123"
+}
+
+import {
+  to = tencentcloud_security_group.sg
+  id = "sg-456"
+}
+
+module "net" {
+  source = "./modules/net"
+}
+`),
+			},
+			"./modules/net": {
+				"subnet.tf": []byte(`
+import {
+  to = tencentcloud_subnet.app
+  id = "subnet-789"
+}
+`),
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"module.net.tencentcloud_subnet.app",
+		"tencentcloud_security_group.sg",
+		"tencentcloud_vpc.main",
+	}, res.ImportTargets)
+}
+
+func TestInspectInvalidImportTargetRejected(t *testing.T) {
+	_, err := Inspect(&InspectReq{
+		Modules: map[string]map[string][]byte{
+			".": {
+				"main.tf": []byte(`
+import {
+  to = invalid_single_segment
+  id = "id-1"
+}
+`),
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "import 'to'")
+}
