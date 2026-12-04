@@ -216,7 +216,14 @@ func (b *mockSpecBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(req)
 		b.updateSeq = append(b.updateSeq, "spec")
 		for _, item := range req.Items {
-			cur := b.specs[item.ID]
+			cur, ok := b.specs[item.ID]
+			if item.ExpectedStatus != "" && (!ok || cur.Status != item.ExpectedStatus) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    errf.RecordNotUpdate,
+					"message": fmt.Sprintf("iac spec %s status mismatch", item.ID),
+				})
+				return
+			}
 			if item.Status != "" {
 				cur.Status = item.Status
 			}
@@ -231,7 +238,7 @@ func (b *mockSpecBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		req := new(dataiac.IacSpecBatchDeleteReq)
 		_ = json.NewDecoder(r.Body).Decode(req)
 		for id, sp := range b.specs {
-			if matchFilterValues(req.Filter, map[string]any{"id": sp.ID}) {
+			if matchFilterValues(req.Filter, map[string]any{"id": sp.ID, "status": string(sp.Status)}) {
 				delete(b.specs, id)
 			}
 		}
@@ -792,4 +799,34 @@ resource "tencentcloud_vpc" "main" {
 	assert.Empty(t, b.updateSeq)
 	assert.Equal(t, "", b.specs[specID].LastRunID)
 	assert.Equal(t, "", b.repos["repo-1"].LastExecVersion)
+}
+
+func TestCleanSingleSkipsWhenUploadingAlreadyActivated(t *testing.T) {
+	initDefaultIacRuntime()
+	b := newMockSpecBackend()
+	cli := client.NewClientSet(&memHTTPClient{handler: b.serveHTTP}, fakeDiscover{})
+	cleaner := newSpecCleaner(cli)
+
+	// 模拟数据库中的记录已经并发转正为 uploaded，而清理协程手里仍是旧快照（status=uploading）。
+	b.specs["spec-race"] = coreiac.IacSpec{
+		ID: "spec-race", BkBizID: 213, RepositoryID: "repo-1", Version: "v1.0.0",
+		Status: enumor.IacSpecStatusUploaded,
+	}
+	b.nodes["node-race"] = coreiac.IacSpecNode{
+		ID: "node-race", RepositoryID: "repo-1", SpecID: "spec-race", NodeType: enumor.IacSpecNodeTypeFile,
+	}
+
+	staleSnapshot := &coreiac.IacSpec{
+		ID: "spec-race", BkBizID: 213, RepositoryID: "repo-1", Version: "v1.0.0",
+		Status: enumor.IacSpecStatusUploading,
+	}
+	err := cleaner.CleanSingle(kit.New(), staleSnapshot)
+	require.NoError(t, err)
+
+	// CAS 检测到状态已变化，必须跳过清理：已生效的 spec 与节点均完整保留。
+	sp, ok := b.specs["spec-race"]
+	require.True(t, ok)
+	assert.Equal(t, enumor.IacSpecStatusUploaded, sp.Status)
+	_, nodeExists := b.nodes["node-race"]
+	assert.True(t, nodeExists)
 }

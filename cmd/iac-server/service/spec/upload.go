@@ -414,8 +414,9 @@ func (u *specUploader) activate(kt *kit.Kit) error {
 
 	err = u.svc.client.DataService().Global.IacSpec.BatchUpdate(kt, &dataiac.IacSpecBatchUpdateReq{
 		Items: []dataiac.IacSpecUpdateField{{
-			ID:     u.specID,
-			Status: enumor.IacSpecStatusUploaded,
+			ID:             u.specID,
+			ExpectedStatus: enumor.IacSpecStatusUploading,
+			Status:         enumor.IacSpecStatusUploaded,
 		}},
 	})
 	if err != nil {

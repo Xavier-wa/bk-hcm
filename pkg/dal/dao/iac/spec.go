@@ -41,7 +41,8 @@ import (
 // IacSpec iac_spec 表 DAO 接口。
 type IacSpec interface {
 	BatchCreateWithTx(kt *kit.Kit, tx *sqlx.Tx, models []tableiac.IacSpecTable) ([]string, error)
-	UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression, model *tableiac.IacSpecTable) error
+	UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression,
+		model *tableiac.IacSpecTable) (int64, error)
 	DeleteWithTx(kt *kit.Kit, tx *sqlx.Tx, expr *filter.Expression) error
 	List(kt *kit.Kit, opt *types.ListOption) (*types.ListIacSpecDetails, error)
 }
@@ -88,26 +89,26 @@ func (d *IacSpecDao) BatchCreateWithTx(kt *kit.Kit, tx *sqlx.Tx, models []tablei
 	return ids, nil
 }
 
-// UpdateWithTx 在事务中按过滤条件更新 iac_spec 记录。
+// UpdateWithTx 在事务中按过滤条件更新 iac_spec 记录并返回受影响行数。
 func (d *IacSpecDao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression,
-	model *tableiac.IacSpecTable) error {
+	model *tableiac.IacSpecTable) (int64, error) {
 
 	if filterExpr == nil {
-		return errf.New(errf.InvalidParameter, "filter expr is nil")
+		return 0, errf.New(errf.InvalidParameter, "filter expr is nil")
 	}
 	if model == nil {
-		return errf.New(errf.InvalidParameter, "iac spec update model is nil")
+		return 0, errf.New(errf.InvalidParameter, "iac spec update model is nil")
 	}
 
 	if err := model.UpdateValidate(); err != nil {
 		logs.Errorf("update validate iac_spec failed, err: %v, rid: %s", err, kt.Rid)
-		return err
+		return 0, err
 	}
 
 	whereExpr, whereValue, err := filterExpr.SQLWhereExpr(tools.DefaultSqlWhereOption)
 	if err != nil {
 		logs.Errorf("generate update where expr for iac_spec failed, err: %v, rid: %s", err, kt.Rid)
-		return err
+		return 0, err
 	}
 
 	opts := utils.NewFieldOptions().
@@ -118,18 +119,18 @@ func (d *IacSpecDao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.E
 	setExpr, toUpdate, err := utils.RearrangeSQLDataWithOption(model, opts)
 	if err != nil {
 		logs.Errorf("rearrange sql data for iac_spec failed, err: %v, rid: %s", err, kt.Rid)
-		return fmt.Errorf("prepare parsed sql set filter expr failed, err: %w", err)
+		return 0, fmt.Errorf("prepare parsed sql set filter expr failed, err: %w", err)
 	}
 
 	sql := fmt.Sprintf(`UPDATE %s %s %s`, model.TableName(), setExpr, whereExpr)
-	_, err = d.Orm.ModifySQLOpts(orm.NewInjectTenantIDOpt(kt.TenantID)).Txn(tx).Update(
+	effected, err := d.Orm.ModifySQLOpts(orm.NewInjectTenantIDOpt(kt.TenantID)).Txn(tx).Update(
 		kt.Ctx, sql, tools.MapMerge(toUpdate, whereValue))
 	if err != nil {
 		logs.ErrorJson("update iac_spec failed, filter: %v, err: %v, rid: %s", filterExpr, err, kt.Rid)
-		return err
+		return 0, err
 	}
 
-	return nil
+	return effected, nil
 }
 
 // DeleteWithTx 在事务中按过滤条件删除 iac_spec 记录。

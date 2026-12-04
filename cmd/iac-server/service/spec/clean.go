@@ -29,6 +29,7 @@ import (
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/criteria/errf"
 	"hcm/pkg/dal/dao/tools"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
@@ -87,7 +88,8 @@ func (c *specCleaner) CleanExpiredAndFailed(kt *kit.Kit) error {
 }
 
 // CleanSingle 清理单个失败或超期 Spec 版本的全部残留数据：
-// 先置 upload_failed 防竞争，再删除节点与暂存 iac_state（不触碰已生效状态），最后删除 iac_spec 主记录。
+// 对超期 uploading 记录先通过 CAS 原子切换为 upload_failed（若状态已变化则中止清理），
+// 再删除节点与暂存 iac_state（不触碰已生效状态），最后仅在 status=upload_failed 条件下删除 iac_spec 主记录。
 func (c *specCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
 	if sp == nil || sp.ID == "" {
 		return nil
@@ -96,11 +98,19 @@ func (c *specCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
 	if sp.Status == enumor.IacSpecStatusUploading {
 		err := c.client.DataService().Global.IacSpec.BatchUpdate(kt, &dataiac.IacSpecBatchUpdateReq{
 			Items: []dataiac.IacSpecUpdateField{{
-				ID:     sp.ID,
-				Status: enumor.IacSpecStatusUploadFailed,
+				ID:             sp.ID,
+				ExpectedStatus: enumor.IacSpecStatusUploading,
+				Status:         enumor.IacSpecStatusUploadFailed,
 			}},
 		})
 		if err != nil {
+			if ef := errf.Error(err); ef != nil && ef.Code == errf.RecordNotUpdate {
+				// 状态已变化（可能已被并发清理、或原上传刚好转正为 uploaded），属于正常并发跳过，
+				// 返回 nil 避免误中断调用方的正常上传流程（若同版本已转正，后续建占位记录会由唯一索引兜底拦截）。
+				logs.Warnf("skip cleaning expired uploading spec because status changed, spec_id: %s, rid: %s",
+					sp.ID, kt.Rid)
+				return nil
+			}
 			logs.Errorf("mark expired uploading spec as upload_failed failed, err: %v, spec_id: %s, rid: %s",
 				err, sp.ID, kt.Rid)
 			return err
@@ -115,7 +125,10 @@ func (c *specCleaner) CleanSingle(kt *kit.Kit, sp *coreiac.IacSpec) error {
 	}
 
 	err := c.client.DataService().Global.IacSpec.BatchDelete(kt, &dataiac.IacSpecBatchDeleteReq{
-		Filter: tools.EqualExpression("id", sp.ID),
+		Filter: tools.ExpressionAnd(
+			tools.RuleEqual("id", sp.ID),
+			tools.RuleEqual("status", enumor.IacSpecStatusUploadFailed),
+		),
 	})
 	if err != nil {
 		logs.Errorf("delete iac spec record failed, err: %v, spec_id: %s, rid: %s", err, sp.ID, kt.Rid)

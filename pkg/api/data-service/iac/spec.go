@@ -96,11 +96,13 @@ func (req *IacSpecBatchUpdateReq) Validate() error {
 }
 
 // IacSpecUpdateField 单条 iac_spec 更新字段。
+// ExpectedStatus 非空时，仅当记录当前状态等于它才会更新，否则返回 errf.RecordNotUpdate。
 type IacSpecUpdateField struct {
-	ID        string               `json:"id" validate:"required,lte=64"`
-	Status    enumor.IacSpecStatus `json:"status" validate:"omitempty,lte=32"`
-	LastRunID string               `json:"last_run_id" validate:"omitempty,lte=64"`
-	Memo      *string              `json:"memo"`
+	ID             string               `json:"id" validate:"required,lte=64"`
+	ExpectedStatus enumor.IacSpecStatus `json:"expected_status" validate:"omitempty,lte=32"`
+	Status         enumor.IacSpecStatus `json:"status" validate:"omitempty,lte=32"`
+	LastRunID      string               `json:"last_run_id" validate:"omitempty,lte=64"`
+	Memo           *string              `json:"memo"`
 }
 
 // Validate 校验 IacSpecUpdateField。
@@ -110,6 +112,11 @@ func (req *IacSpecUpdateField) Validate() error {
 	}
 	if req.Status == "" && req.LastRunID == "" && req.Memo == nil {
 		return errors.New("at least one of status, last_run_id, memo must be set")
+	}
+	if req.ExpectedStatus != "" {
+		if err := req.ExpectedStatus.Validate(); err != nil {
+			return err
+		}
 	}
 	if req.Status != "" {
 		if err := req.Status.Validate(); err != nil {

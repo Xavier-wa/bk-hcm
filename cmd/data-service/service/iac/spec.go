@@ -113,16 +113,30 @@ func (svc *service) BatchUpdateIacSpec(cts *rest.Contexts) (any, error) {
 				Memo:      item.Memo,
 				Reviser:   cts.Kit.User,
 			}
-			if err := svc.dao.IacSpec().UpdateWithTx(cts.Kit, txn, tools.EqualExpression("id", item.ID),
-				model); err != nil {
+			filterExpr := tools.EqualExpression("id", item.ID)
+			if item.ExpectedStatus != "" {
+				filterExpr = tools.ExpressionAnd(
+					tools.RuleEqual("id", item.ID),
+					tools.RuleEqual("status", item.ExpectedStatus),
+				)
+			}
+			effected, err := svc.dao.IacSpec().UpdateWithTx(cts.Kit, txn, filterExpr, model)
+			if err != nil {
 				logs.Errorf("update iac spec in db failed, id: %s, err: %v, rid: %s", item.ID, err, cts.Kit.Rid)
 				return nil, err
+			}
+			if item.ExpectedStatus != "" && effected == 0 {
+				return nil, errf.Newf(errf.RecordNotUpdate,
+					"iac spec %s status mismatch, expected %s", item.ID, item.ExpectedStatus)
 			}
 		}
 		return nil, nil
 	})
 	if err != nil {
 		logs.Errorf("batch update iac spec transaction failed, err: %v, rid: %s", err, cts.Kit.Rid)
+		if ef := errf.Error(err); ef != nil && ef.Code != errf.Unknown {
+			return nil, ef
+		}
 		return nil, errf.NewFromErr(errf.Aborted, err)
 	}
 
