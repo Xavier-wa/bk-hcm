@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"hcm/pkg/iac/specialvalue"
+
 	"github.com/stretchr/testify/assert"
 )
 
@@ -133,6 +135,7 @@ func TestParser_ConcurrentSafety(t *testing.T) {
 	parseReq := buildThreeModuleProjectReq()
 	lazyProvReq := build50BlocksProjectReq()
 	evalReq := buildBenchmarkEvalReq()
+	unkEvalReq := buildUnknownBenchmarkEvalReq()
 
 	const goroutines = 50
 	var wg sync.WaitGroup
@@ -154,12 +157,34 @@ func TestParser_ConcurrentSafety(t *testing.T) {
 
 			eRes, eErr := parser.EvalBlock(evalReq)
 			assert.NoError(t, eErr)
-			assert.Equal(t, "127.0.0.1", eRes["bk_host_innerip"])
-			assert.Equal(t, "213", eRes["bk_biz_id"])
-			assert.Equal(t, "PROD-TKE-VPC-EXISTING-001", eRes["cluster_label"])
+			assert.Equal(t, "127.0.0.1", eRes.Config["bk_host_innerip"])
+			assert.Equal(t, "213", eRes.Config["bk_biz_id"])
+			assert.Equal(t, "PROD-TKE-VPC-EXISTING-001", eRes.Config["cluster_label"])
+
+			uRes, uErr := parser.EvalBlock(unkEvalReq)
+			assert.NoError(t, uErr)
+			assert.Equal(t, []string{"instance_name", "security_group_ids[1]", "tags.sg"}, uRes.UnknownPaths)
 		}()
 	}
 	wg.Wait()
+}
+
+func buildUnknownBenchmarkEvalReq() *EvalReq {
+	return &EvalReq{
+		Config: map[string]any{"operator": "user"},
+		PendingExprs: map[string]string{
+			"instance_name":      `"cvm-${tencentcloud_security_group.sg.id}"`,
+			"security_group_ids": `["sg-keep", tencentcloud_security_group.sg.id]`,
+			"tags":               `{ env = "prod", sg = tencentcloud_security_group.sg.id }`,
+			"desc":               `tencentcloud_security_group.sg.name`,
+		},
+		DependencyStates: map[string]map[string]any{
+			"tencentcloud_security_group.sg": {
+				"id":   specialvalue.NewUnknown(),
+				"name": "web-sg",
+			},
+		},
+	}
 }
 
 // TestParser_PerformanceAssertions 检查 50 个节点的 Parse 耗时 < 50ms，单次 EvalBlock 耗时 < 5ms。
@@ -198,15 +223,20 @@ func BenchmarkParse_50Blocks(b *testing.B) {
 	}
 }
 
-// BenchmarkEvalBlock 测试单次 EvalBlock 的性能。
+// BenchmarkEvalBlock 测试单次 EvalBlock（含常规与 unknown 传播场景）的性能（< 5ms）。
 func BenchmarkEvalBlock(b *testing.B) {
 	parser := NewParser()
 	req := buildBenchmarkEvalReq()
+	unkReq := buildUnknownBenchmarkEvalReq()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		out, err := parser.EvalBlock(req)
-		if err != nil || out["bk_biz_id"] != "213" {
+		if err != nil || out.Config["bk_biz_id"] != "213" {
 			b.Fatalf("unexpected eval failure: %v", err)
+		}
+		uOut, err := parser.EvalBlock(unkReq)
+		if err != nil || len(uOut.UnknownPaths) != 3 {
+			b.Fatalf("unexpected unknown eval failure: %v", err)
 		}
 	}
 }

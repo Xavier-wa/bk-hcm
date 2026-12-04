@@ -162,3 +162,11 @@ func (req *EvalReq) Validate() error {
 	}
 	return nil
 }
+
+// EvalResult 阶段二单节点求值结果。
+type EvalResult struct {
+	// Config 求值并回填后的配置值（保留原位 unknown 标记对象）
+	Config map[string]any `json:"config"`
+	// UnknownPaths 最终 Config 中所有 unknown 叶子路径（点分与下标格式，如 security_group_ids[1]，字典序去重）
+	UnknownPaths []string `json:"unknown_paths,omitempty"`
+}

@@ -31,6 +31,7 @@ import (
 	"hcm/cmd/hc-service/logics/tfruntime/codec"
 	coreplugin "hcm/pkg/api/core/plugin"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/plugin/tfplugin5"
 	cvt "hcm/pkg/tools/converter"
 
@@ -206,6 +207,107 @@ func convertReplacePaths(paths []*tfplugin5.AttributePath) []string {
 	return out
 }
 
+// toTFUnknowns 递归将 HCM unknown 替换为 TF 用的 codec.Unknown，不修改入参。
+func toTFUnknowns(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	converted := toTFUnknownValue(m)
+	out, _ := converted.(map[string]any)
+	return out
+}
+
+func toTFUnknownValue(val any) any {
+	if specialvalue.IsUnknown(val) {
+		return codec.Unknown
+	}
+	switch typed := val.(type) {
+	case map[string]any:
+		if typed == nil {
+			return nil
+		}
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = toTFUnknownValue(v)
+		}
+		return out
+	case []any:
+		if typed == nil {
+			return nil
+		}
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = toTFUnknownValue(elem)
+		}
+		return out
+	case []map[string]any:
+		if typed == nil {
+			return nil
+		}
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = toTFUnknownValue(elem)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+// toHCMUnknowns 递归将 TF 返回的 codec.Unknown 替换为 HCM unknown，并把 *big.Float 转为普通 JSON 数值。
+func toHCMUnknowns(state map[string]any) (map[string]any, bool) {
+	if state == nil {
+		return nil, false
+	}
+	converted, hadUnknown := toHCMUnknownValue(state)
+	out, _ := converted.(map[string]any)
+	return out, hadUnknown
+}
+
+func toHCMUnknownValue(val any) (any, bool) {
+	if val == codec.Unknown {
+		return specialvalue.NewUnknown(), true
+	}
+	switch typed := val.(type) {
+	case *big.Float:
+		return normalizeBigFloat(typed), false
+	case map[string]any:
+		if typed == nil {
+			return nil, false
+		}
+		out := make(map[string]any, len(typed))
+		anyUnknown := false
+		for k, v := range typed {
+			child, childUnknown := toHCMUnknownValue(v)
+			if childUnknown {
+				anyUnknown = true
+			}
+			out[k] = child
+		}
+		return out, anyUnknown
+	case []any:
+		if typed == nil {
+			return nil, false
+		}
+		out := make([]any, len(typed))
+		anyUnknown := false
+		for i, elem := range typed {
+			child, elemUnknown := toHCMUnknownValue(elem)
+			if elemUnknown {
+				anyUnknown = true
+			}
+			out[i] = child
+		}
+		return out, anyUnknown
+	default:
+		return val, false
+	}
+}
+
+func isAnyUnknown(v any) bool {
+	return v == codec.Unknown || specialvalue.IsUnknown(v)
+}
+
 // nullifyUnknowns 递归遍历状态树（map[string]any 与 []any），将底层解码出的 codec.Unknown 哨兵值置为 nil，
 // 同时将 *big.Float 归一化为标准 JSON 数值类型（int64、uint64 或 float64），并返回原状态树中是否包含 codec.Unknown。
 func nullifyUnknowns(state map[string]any) (map[string]any, bool) {
@@ -282,8 +384,12 @@ func normalizeUint64(u uint64) any {
 	return u
 }
 
-// stateEqual 递归比较两份状态树在结构与数值上是否相等，抹平 JSON 反序列化的 float64 与插件解码的 *big.Float 类型差异。
+// stateEqual 递归比较两份状态树在结构与数值上是否相等，抹平 JSON 反序列化的 float64 与插件解码的 *big.Float 类型差异；
+// 遇任意未知值（codec.Unknown 或协议 unknown）一律返回 false。
 func stateEqual(a, b any) bool {
+	if isAnyUnknown(a) || isAnyUnknown(b) {
+		return false
+	}
 	if na, ok := normalizeNumeric(a); ok {
 		nb, okB := normalizeNumeric(b)
 		return okB && na == nb

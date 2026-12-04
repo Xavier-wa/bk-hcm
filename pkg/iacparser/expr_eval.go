@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/tools/maps"
 
 	"github.com/hashicorp/hcl/v2"
@@ -603,6 +604,9 @@ func callStaticFunction(expr *hclsyntax.FunctionCallExpr, fn function.Function, 
 	if err != nil {
 		return nil, fmt.Errorf("function %q evaluation failed: %w", expr.Name, err)
 	}
+	if err := validateCtyNoReservedKey(res); err != nil {
+		return nil, err
+	}
 	return &evalValue{ctyVal: res}, nil
 }
 
@@ -699,7 +703,11 @@ func evalObjectItemKey(keyExpr hclsyntax.Expression, ctx *moduleEvalCtx) (string
 		// 套了圆括号（如 { (var.k) = "prod" }）再往下算变量的值
 		if !okExpr.ForceNonLiteral {
 			if st, isTrav := okExpr.Wrapped.(*hclsyntax.ScopeTraversalExpr); isTrav && len(st.Traversal) == 1 {
-				return st.Traversal.RootName(), nil
+				key := st.Traversal.RootName()
+				if key == constant.IaCSpecialValueKey {
+					return "", fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+				}
+				return key, nil
 			}
 		}
 		keyExpr = okExpr.Wrapped
@@ -708,7 +716,11 @@ func evalObjectItemKey(keyExpr hclsyntax.Expression, ctx *moduleEvalCtx) (string
 	if err != nil || kv.isPending || kv.ctyVal.Type() != cty.String {
 		return "", fmt.Errorf("object key must evaluate to a static string")
 	}
-	return kv.ctyVal.AsString(), nil
+	key := kv.ctyVal.AsString()
+	if key == constant.IaCSpecialValueKey {
+		return "", fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+	}
+	return key, nil
 }
 
 // evalBinaryOpExpr 处理二元运算表达式（如加减乘除、比较、逻辑与或），比如 count.index + 1。

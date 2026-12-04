@@ -41,6 +41,7 @@ import (
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/plugin/tfplugin5"
@@ -257,13 +258,10 @@ func makeErrorDiag(summary, detail string, steps ...*tfplugin5.AttributePath_Ste
 	}
 }
 
-func TestTFPluginAdaptor_ExecuteAndPlan_RecomputeAndCloseIdempotent(t *testing.T) {
-	mp := &mockProvider{
+func newRecomputeMockProvider() *mockProvider {
+	return &mockProvider{
 		readResFn: func(_ string, cur map[string]any, _ []byte) (*types.ReadResourceResult, error) {
-			return &types.ReadResourceResult{
-				NewState: cur,
-				Private:  []byte("refreshed-priv"),
-			}, nil
+			return &types.ReadResourceResult{NewState: cur, Private: []byte("refreshed-priv")}, nil
 		},
 		planFn: func(_ string, _, proposed, _ map[string]any, priv []byte) (*types.PlanResult, error) {
 			planned := map[string]any{
@@ -292,11 +290,19 @@ func TestTFPluginAdaptor_ExecuteAndPlan_RecomputeAndCloseIdempotent(t *testing.T
 				"id":            "ins-999",
 				"instance_name": planned["instance_name"],
 				"image_id":      "img-new",
-				"clouds":        planned["clouds"],
+				"clouds": map[string]any{
+					"names": []any{
+						map[string]any{"region": "ap-shanghai", "name": "auto-sh"},
+					},
+				},
 			}
 			return &types.ApplyResult{NewState: out, Private: []byte("applied-priv")}, nil
 		},
 	}
+}
+
+func TestTFPluginAdaptor_ExecuteAndPlan_RecomputeAndCloseIdempotent(t *testing.T) {
+	mp := newRecomputeMockProvider()
 
 	adp := newTestAdaptor(mp)
 	kt := kit.New()
@@ -320,7 +326,7 @@ func TestTFPluginAdaptor_ExecuteAndPlan_RecomputeAndCloseIdempotent(t *testing.T
 	}
 	priorPrivB64 := base64.StdEncoding.EncodeToString([]byte("prior-priv"))
 
-	// 1. Plan 验证：嵌套列表下标 recompute ("clouds.names[0].name") 置 nil、codec.Unknown 清理为 nil、RequiresReplace 转换
+	// 1. Plan 验证：嵌套列表下标 recompute 置 unknown、codec.Unknown 转为协议 unknown、RequiresReplace 转换
 	planRes, err := adp.Plan(kt, &proto.PlanReq{
 		CommonInstanceReq: proto.CommonInstanceReq{
 			Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_instance",
@@ -331,11 +337,11 @@ func TestTFPluginAdaptor_ExecuteAndPlan_RecomputeAndCloseIdempotent(t *testing.T
 		PriorPrivate: cvt.ValToPtr(priorPrivB64),
 	})
 	require.NoError(t, err)
-	assert.Nil(t, planRes.State["id"])
+	assert.Equal(t, specialvalue.NewUnknown(), planRes.State["id"])
 	assert.Equal(t, []string{"clouds.names[0].region"}, planRes.ReplacePaths)
 	cloudsMap := mp.lastPlanProposed["clouds"].(map[string]any)
 	namesSlice := cloudsMap["names"].([]any)
-	assert.Nil(t, namesSlice[0].(map[string]any)["name"])
+	assert.Equal(t, codec.Unknown, namesSlice[0].(map[string]any)["name"])
 	assert.Equal(t, "img-old", mp.lastPlanProposed["image_id"])
 
 	// 2. Execute 验证：4 步 RPC 全部落在同一 Lease 上，且 Close 幂等调用 Release 1 次
@@ -400,6 +406,11 @@ func TestTFPluginAdaptor_ValidateInterceptAndDriftStateMachine(t *testing.T) {
 		readResFn: func(_ string, _ map[string]any, _ []byte) (*types.ReadResourceResult, error) {
 			return &types.ReadResourceResult{NewState: nil}, nil
 		},
+		applyFn: func(_ string, _, _, _ map[string]any, _ []byte) (*types.ApplyResult, error) {
+			return &types.ApplyResult{
+				NewState: map[string]any{"id": "ins-new", "instance_name": "vm-recreate", "image_id": "img-new"},
+			}, nil
+		},
 	}
 	adpGone := newTestAdaptor(mpRemoteGone)
 	delExec, err := adpGone.Execute(kt, &proto.ExecuteReq{
@@ -431,7 +442,7 @@ func TestTFPluginAdaptor_ValidateInterceptAndDriftStateMachine(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, updExec.Status)
 	assert.Nil(t, mpRemoteGone.lastPlanPrior)
-	assert.Nil(t, mpRemoteGone.lastPlanProposed["image_id"])
+	assert.Equal(t, codec.Unknown, mpRemoteGone.lastPlanProposed["image_id"])
 }
 
 func TestTFPluginAdaptor_ExecuteThreeLevelStateSalvage(t *testing.T) {
@@ -512,14 +523,8 @@ func TestTFPluginAdaptor_ExecuteThreeLevelStateSalvage(t *testing.T) {
 	assert.Nil(t, res3.State)
 }
 
-func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
-	kt := kit.New()
-	commonRes := proto.CommonInstanceReq{
-		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_zone",
-	}
-
-	// 1. Import 正例与远端对象不存在（NewState == nil）主动封装 Error Diagnostic
-	mpImp := &mockProvider{
+func newImportTestMockProvider() *mockProvider {
+	return &mockProvider{
 		importFn: func(typeName, id string) (*types.ImportResult, error) {
 			return &types.ImportResult{
 				Imported: []types.ImportedResource{{
@@ -539,20 +544,10 @@ func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
 			}, nil
 		},
 	}
-	adpImp := newTestAdaptor(mpImp)
-	impOK, err := adpImp.Import(kt, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "ins-777"})
-	require.NoError(t, err)
-	assert.Equal(t, "imported-vm", impOK.State["instance_name"])
-	assert.Empty(t, impOK.Diagnostics)
+}
 
-	imp404, err := adpImp.Import(kt, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "not-exist"})
-	require.NoError(t, err)
-	assert.Nil(t, imp404.State)
-	require.Len(t, imp404.Diagnostics, 1)
-	assert.Equal(t, constant.TFPluginDiagImportNonExistent, imp404.Diagnostics[0].Message)
-
-	// 2. ReadData：前置校验拦截、空状态封装诊断、残留 codec.Unknown 清理并封装诊断
-	mpDS := &mockProvider{
+func newReadDataTestMockProvider() *mockProvider {
+	return &mockProvider{
 		readDataFn: func(_ string, cfg map[string]any) (*types.ReadDataSourceResult, error) {
 			switch cfg["zone"] {
 			case "null-state":
@@ -568,6 +563,27 @@ func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
 			}
 		},
 	}
+}
+
+func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
+	kt := kit.New()
+	commonRes := proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_zone",
+	}
+
+	adpImp := newTestAdaptor(newImportTestMockProvider())
+	impOK, err := adpImp.Import(kt, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "ins-777"})
+	require.NoError(t, err)
+	assert.Equal(t, "imported-vm", impOK.State["instance_name"])
+	assert.Empty(t, impOK.Diagnostics)
+
+	imp404, err := adpImp.Import(kt, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "not-exist"})
+	require.NoError(t, err)
+	assert.Nil(t, imp404.State)
+	require.Len(t, imp404.Diagnostics, 1)
+	assert.Equal(t, constant.TFPluginDiagImportNonExistent, imp404.Diagnostics[0].Message)
+
+	mpDS := newReadDataTestMockProvider()
 	adpDS := newTestAdaptor(mpDS)
 	dsNull, err := adpDS.ReadData(kt, &proto.ReadDataReq{
 		CommonInstanceReq: commonRes,
@@ -583,11 +599,10 @@ func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
 		Config:            map[string]any{"zone": "unknown-val"},
 	})
 	require.NoError(t, err)
-	assert.Nil(t, dsUnk.State["id"])
+	assert.Nil(t, dsUnk.State)
 	require.Len(t, dsUnk.Diagnostics, 1)
 	assert.Equal(t, constant.TFPluginDiagStateNotWhollyKnown, dsUnk.Diagnostics[0].Message)
 
-	// 3. Validate 按 config_type 分流：同名 tencentcloud_zone 分别触发 Resource 与 DataSource 校验
 	beforeDataCalls := mpDS.validateDataCalls.Load()
 	_, err = adpDS.Validate(kt, &proto.ValidateReq{
 		CommonInstanceReq: commonRes,
@@ -606,7 +621,6 @@ func TestTFPluginAdaptor_ImportReadDataValidateRefreshAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, beforeDataCalls+1, mpDS.validateDataCalls.Load())
 
-	// 4. Refresh：远端已删除时返回 State == nil 且无 Error；底层非 ErrDiagnostic 故障转 errf.Aborted
 	refGone, err := adpImp.Refresh(kt, &proto.RefreshReq{
 		CommonInstanceReq: commonRes,
 		State:             map[string]any{"id": "not-exist"},
@@ -848,4 +862,181 @@ func TestTFPluginAdaptor_BigFloatNormalizationAndDriftEquality(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, enumor.IaCPluginTaskStatusFailed, failedNoDrift.Status)
 	assert.Nil(t, failedNoDrift.State)
+}
+
+func TestConvertProtocolAndCodecBidirectionalAndStateEqual(t *testing.T) {
+	orig := map[string]any{
+		"id":   specialvalue.NewUnknown(),
+		"tags": map[string]any{"env": "prod", "sg": specialvalue.NewUnknown()},
+		"ids":  []any{"sg-1", specialvalue.NewUnknown()},
+	}
+	asTF := toTFUnknowns(orig)
+	assert.Equal(t, codec.Unknown, asTF["id"])
+	assert.Equal(t, specialvalue.NewUnknown(), orig["id"])
+	assert.Equal(t, codec.Unknown, asTF["tags"].(map[string]any)["sg"])
+	assert.Equal(t, codec.Unknown, asTF["ids"].([]any)[1])
+
+	asTF["port"] = big.NewFloat(80)
+	asHCM, hadUnk := toHCMUnknowns(asTF)
+	assert.True(t, hadUnk)
+	assert.Equal(t, specialvalue.NewUnknown(), asHCM["id"])
+	assert.Equal(t, int64(80), asHCM["port"])
+
+	assert.False(t, stateEqual(codec.Unknown, codec.Unknown))
+	assert.False(t, stateEqual(specialvalue.NewUnknown(), specialvalue.NewUnknown()))
+	assert.False(t, stateEqual(map[string]any{"id": codec.Unknown}, map[string]any{"id": codec.Unknown}))
+	assert.True(t, stateEqual(map[string]any{"port": big.NewFloat(80)}, map[string]any{"port": float64(80)}))
+}
+
+func TestTFPluginAdaptor_PlanUnknownAndReadDataDeferred(t *testing.T) {
+	kt := kit.New()
+	commonRes := proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_instance",
+	}
+	commonDS := proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_zone",
+	}
+
+	mp := &mockProvider{
+		planFn: func(_ string, _, proposed, cfg map[string]any, _ []byte) (*types.PlanResult, error) {
+			assert.Equal(t, codec.Unknown, cfg["image_id"])
+			assert.Equal(t, codec.Unknown, proposed["id"])
+			return &types.PlanResult{
+				PlannedState: map[string]any{
+					"id":            codec.Unknown,
+					"instance_name": "vm-1",
+					"project_id":    big.NewFloat(80),
+				},
+			}, nil
+		},
+	}
+	adp := newTestAdaptor(mp)
+	planRes, err := adp.Plan(kt, &proto.PlanReq{
+		CommonInstanceReq: commonRes,
+		Config:            map[string]any{"instance_name": "vm-1", "image_id": specialvalue.NewUnknown()},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, specialvalue.NewUnknown(), planRes.State["id"])
+	assert.Equal(t, int64(80), planRes.State["project_id"])
+
+	// Deferred ReadData: validation passes -> 0 ReadDataSource calls, outputs become unknown
+	defRes, err := adp.ReadData(kt, &proto.ReadDataReq{
+		CommonInstanceReq: commonDS,
+		Config:            map[string]any{"zone": specialvalue.NewUnknown()},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), mp.readDataCalls.Load())
+	assert.Equal(t, specialvalue.NewUnknown(), defRes.State["id"])
+	assert.Equal(t, specialvalue.NewUnknown(), defRes.State["zone"])
+
+	// Deferred ReadData: validation fails -> State nil + Error diagnostic, 0 ReadDataSource calls
+	mpValFail := &mockProvider{
+		validateDataFn: func(_ string, cfg map[string]any) (*types.ValidateResult, error) {
+			assert.Equal(t, codec.Unknown, cfg["zone"])
+			return &types.ValidateResult{
+				Diagnostics: []*tfplugin5.Diagnostic{makeErrorDiag("bad filter", "invalid")},
+			}, executor.ErrDiagnostic
+		},
+	}
+	failRes, err := newTestAdaptor(mpValFail).ReadData(kt, &proto.ReadDataReq{
+		CommonInstanceReq: commonDS,
+		Config:            map[string]any{"zone": specialvalue.NewUnknown()},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, failRes.State)
+	require.Len(t, failRes.Diagnostics, 1)
+	assert.Equal(t, int32(0), mpValFail.readDataCalls.Load())
+}
+
+func TestTFPluginAdaptor_ExecuteResidualUnknownOrphanProtection(t *testing.T) {
+	kt := kit.New()
+	commonRes := proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_instance",
+	}
+
+	cases := []struct {
+		name     string
+		applyErr error
+	}{
+		{name: "provider returns nil error with residual unknown", applyErr: nil},
+		{name: "provider returns ErrDiagnostic with residual unknown", applyErr: executor.ErrDiagnostic},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := &mockProvider{
+				applyFn: func(_ string, _, _, _ map[string]any, _ []byte) (*types.ApplyResult, error) {
+					var diags []*tfplugin5.Diagnostic
+					if tc.applyErr != nil {
+						diags = []*tfplugin5.Diagnostic{makeErrorDiag("partial failure", "timeout")}
+					}
+					return &types.ApplyResult{
+						NewState:    map[string]any{"id": "ins-123", "image_id": codec.Unknown},
+						Diagnostics: diags,
+					}, tc.applyErr
+				},
+			}
+			res, err := newTestAdaptor(mp).Execute(kt, &proto.ExecuteReq{
+				CommonInstanceReq: commonRes,
+				Config:            map[string]any{"instance_name": "vm-1"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, enumor.IaCPluginTaskStatusFailed, res.Status)
+			assert.Equal(t, "ins-123", res.State["id"])
+			assert.Nil(t, res.State["image_id"])
+			assert.Contains(t, res.Message, constant.TFPluginDiagStateNotWhollyKnown)
+		})
+	}
+}
+
+func TestTFPluginAdaptor_ReadOnlyAndPreRefreshResidualUnknownReturnNil(t *testing.T) {
+	kt := kit.New()
+	commonRes := proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "inst-001", TypeName: "tencentcloud_instance",
+	}
+	unkState := map[string]any{"id": "ins-1", "image_id": codec.Unknown}
+
+	mp := &mockProvider{
+		readResFn: func(_ string, _ map[string]any, _ []byte) (*types.ReadResourceResult, error) {
+			return &types.ReadResourceResult{NewState: unkState}, nil
+		},
+	}
+	adp := newTestAdaptor(mp)
+
+	// Import returns State == nil + TFPluginDiagStateNotWhollyKnown
+	impRes, err := adp.Import(kt, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "ins-1"})
+	require.NoError(t, err)
+	assert.Nil(t, impRes.State)
+	require.Len(t, impRes.Diagnostics, 1)
+	assert.Equal(t, constant.TFPluginDiagStateNotWhollyKnown, impRes.Diagnostics[0].Message)
+
+	// Refresh returns State == nil + TFPluginDiagStateNotWhollyKnown
+	refRes, err := adp.Refresh(kt, &proto.RefreshReq{CommonInstanceReq: commonRes,
+		State: map[string]any{"id": "ins-1"}})
+	require.NoError(t, err)
+	assert.Nil(t, refRes.State)
+	require.Len(t, refRes.Diagnostics, 1)
+	assert.Equal(t, constant.TFPluginDiagStateNotWhollyKnown, refRes.Diagnostics[0].Message)
+
+	// Pre-Refresh on Plan & Execute blocks PlanResourceChange/ApplyResourceChange and returns State == nil
+	planRes, err := adp.Plan(kt, &proto.PlanReq{
+		CommonInstanceReq: commonRes,
+		PriorState:        map[string]any{"id": "ins-1", "instance_name": "vm-1"},
+		Config:            map[string]any{"instance_name": "vm-2"},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, planRes.State)
+	assert.Equal(t, int32(0), mp.planCalls.Load())
+	require.Len(t, planRes.Diagnostics, 1)
+	assert.Equal(t, constant.TFPluginDiagStateNotWhollyKnown, planRes.Diagnostics[0].Message)
+
+	execRes, err := adp.Execute(kt, &proto.ExecuteReq{
+		CommonInstanceReq: commonRes,
+		PriorState:        map[string]any{"id": "ins-1", "instance_name": "vm-1"},
+		Config:            map[string]any{"instance_name": "vm-2"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, enumor.IaCPluginTaskStatusFailed, execRes.Status)
+	assert.Nil(t, execRes.State)
+	assert.Equal(t, int32(0), mp.planCalls.Load())
+	assert.Equal(t, int32(0), mp.applyCalls.Load())
 }

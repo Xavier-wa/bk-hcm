@@ -22,7 +22,9 @@ package schema
 import (
 	"fmt"
 
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/tools/assert"
 
 	tfjson "github.com/hashicorp/terraform-json"
@@ -59,8 +61,16 @@ func JoinFieldPath(prefix, key string) string {
 }
 
 // ValidateCtyType 递归校验 JSON 值是否符合声明的 cty.Type（支持标量、List/Set、Map、Object、Tuple）。
-func ValidateCtyType(ty cty.Type, val any, fieldPath string) error {
+// allowUnknown 为 true 时允许合法的协议 unknown 标记对象原位放行，为 false 时严格拒绝 unknown。
+func ValidateCtyType(ty cty.Type, val any, fieldPath string, allowUnknown bool) error {
+	if allowUnknown && specialvalue.IsUnknown(val) {
+		return nil
+	}
+	// 未声明具体类型或为动态类型时不限制值类型，只检查其中是否有非法的特殊值。
 	if ty == cty.NilType || ty == cty.DynamicPseudoType {
+		if err := specialvalue.ValidateSpecialValue(fieldPath, val, allowUnknown); err != nil {
+			return errf.NewFromErr(errf.InvalidParameter, err)
+		}
 		return nil
 	}
 
@@ -78,13 +88,13 @@ func ValidateCtyType(ty cty.Type, val any, fieldPath string) error {
 			return errf.Newf(errf.InvalidParameter, "property %q expects number value", fieldPath)
 		}
 	case ty.IsListType() || ty.IsSetType():
-		return validateCtySlice(ty.ElementType(), val, fieldPath)
+		return validateCtySlice(ty.ElementType(), val, fieldPath, allowUnknown)
 	case ty.IsMapType():
-		return validateCtyMap(ty.ElementType(), val, fieldPath)
+		return validateCtyMap(ty.ElementType(), val, fieldPath, allowUnknown)
 	case ty.IsObjectType():
-		return validateCtyObject(ty, val, fieldPath)
+		return validateCtyObject(ty, val, fieldPath, allowUnknown)
 	case ty.IsTupleType():
-		return validateCtyTuple(ty, val, fieldPath)
+		return validateCtyTuple(ty, val, fieldPath, allowUnknown)
 	default:
 		return nil
 	}
@@ -93,10 +103,13 @@ func ValidateCtyType(ty cty.Type, val any, fieldPath string) error {
 }
 
 // validateCtyObject 校验 cty.Object 结构体的非可选字段必填性、未知字段拦截及各子字段类型。
-func validateCtyObject(ty cty.Type, val any, fieldPath string) error {
+func validateCtyObject(ty cty.Type, val any, fieldPath string, allowUnknown bool) error {
 	objMap, ok := val.(map[string]any)
 	if !ok {
 		return errf.Newf(errf.InvalidParameter, "property %q expects object value", fieldPath)
+	}
+	if err := rejectSpecialValueMap(objMap, fieldPath, allowUnknown); err != nil {
+		return err
 	}
 	attrTypes := ty.AttributeTypes()
 	for k := range attrTypes {
@@ -119,7 +132,7 @@ func validateCtyObject(ty cty.Type, val any, fieldPath string) error {
 		if itemVal == nil {
 			continue
 		}
-		if err := ValidateCtyType(attrTy, itemVal, itemPath); err != nil {
+		if err := ValidateCtyType(attrTy, itemVal, itemPath, allowUnknown); err != nil {
 			return err
 		}
 	}
@@ -127,7 +140,7 @@ func validateCtyObject(ty cty.Type, val any, fieldPath string) error {
 }
 
 // validateCtyTuple 校验 cty.Tuple 定长数组的长度与各位置元素类型。
-func validateCtyTuple(ty cty.Type, val any, fieldPath string) error {
+func validateCtyTuple(ty cty.Type, val any, fieldPath string, allowUnknown bool) error {
 	sliceVal, ok := val.([]any)
 	if !ok {
 		return errf.Newf(errf.InvalidParameter, "property %q expects tuple/array value", fieldPath)
@@ -142,37 +155,51 @@ func validateCtyTuple(ty cty.Type, val any, fieldPath string) error {
 			continue
 		}
 		itemPath := fmt.Sprintf("%s[%d]", fieldPath, i)
-		if err := ValidateCtyType(elemTy, sliceVal[i], itemPath); err != nil {
+		if err := ValidateCtyType(elemTy, sliceVal[i], itemPath, allowUnknown); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateCtySlice(elemType cty.Type, val any, fieldPath string) error {
+func validateCtySlice(elemType cty.Type, val any, fieldPath string, allowUnknown bool) error {
 	sliceVal, ok := val.([]any)
 	if !ok {
 		return errf.Newf(errf.InvalidParameter, "property %q expects list/array value", fieldPath)
 	}
 	for i, item := range sliceVal {
 		itemPath := fmt.Sprintf("%s[%d]", fieldPath, i)
-		if err := ValidateCtyType(elemType, item, itemPath); err != nil {
+		if err := ValidateCtyType(elemType, item, itemPath, allowUnknown); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateCtyMap(elemType cty.Type, val any, fieldPath string) error {
+func validateCtyMap(elemType cty.Type, val any, fieldPath string, allowUnknown bool) error {
 	mapVal, ok := val.(map[string]any)
 	if !ok {
 		return errf.Newf(errf.InvalidParameter, "property %q expects map/object value", fieldPath)
 	}
+	if err := rejectSpecialValueMap(mapVal, fieldPath, allowUnknown); err != nil {
+		return err
+	}
 	for k, item := range mapVal {
 		itemPath := JoinFieldPath(fieldPath, k)
-		if err := ValidateCtyType(elemType, item, itemPath); err != nil {
+		if err := ValidateCtyType(elemType, item, itemPath, allowUnknown); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// rejectSpecialValueMap 拦截含协议保留键的对象，避免在 Map/Object 校验路径中漏放畸形特殊值或非法 unknown。
+func rejectSpecialValueMap(m map[string]any, fieldPath string, allowUnknown bool) error {
+	if _, hasSpecial := m[constant.IaCSpecialValueKey]; !hasSpecial {
+		return nil
+	}
+	if err := specialvalue.ValidateSpecialValue(fieldPath, m, allowUnknown); err != nil {
+		return errf.NewFromErr(errf.InvalidParameter, err)
+	}
+	return errf.Newf(errf.InvalidParameter, "property %q contains invalid special value object", fieldPath)
 }

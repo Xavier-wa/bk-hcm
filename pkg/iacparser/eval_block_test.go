@@ -22,7 +22,11 @@ package iacparser
 import (
 	"testing"
 
+	"hcm/pkg/criteria/constant"
+	"hcm/pkg/iac/specialvalue"
+
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // buildHostEvalReq 构造 bkcmdb_host 节点的 EvalBlock 测试请求。
@@ -105,6 +109,8 @@ func TestParser_EvalBlock_MapPaths(t *testing.T) {
 	parser := NewParser()
 	out, err := parser.EvalBlock(buildMapPathsEvalReq())
 	assert.NoError(t, err)
+	require.NotNil(t, out)
+	assert.Empty(t, out.UnknownPaths)
 	assert.Equal(t, map[string]any{
 		"tags": map[string]any{
 			"app.k8s.io/name": "vpc-special",
@@ -115,7 +121,7 @@ func TestParser_EvalBlock_MapPaths(t *testing.T) {
 		"labels_map": map[string]any{
 			"env.prod": map[string]any{"value": "vpc-special"},
 		},
-	}, out)
+	}, out.Config)
 
 	vpcDeps := map[string]map[string]any{"tencentcloud_vpc.main": {"id": "vpc-1"}}
 	errCases := []struct {
@@ -222,11 +228,13 @@ func TestParser_EvalBlock(t *testing.T) {
 	parser := NewParser()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := parser.EvalBlock(tc.req)
+			res, err := parser.EvalBlock(tc.req)
 			assert.NoError(t, err)
-			assert.Equal(t, tc.wantConfig, out)
+			require.NotNil(t, res)
+			assert.Equal(t, tc.wantConfig, res.Config)
+			assert.Empty(t, res.UnknownPaths)
 			if tc.verifyFn != nil {
-				tc.verifyFn(t, tc.req, out)
+				tc.verifyFn(t, tc.req, res.Config)
 			}
 		})
 	}
@@ -328,4 +336,238 @@ func TestParser_EvalBlock_ForbiddenFunctions(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.errContains)
 		})
 	}
+}
+
+func TestParser_EvalBlock_UnknownPropagationAndLeafPaths(t *testing.T) {
+	req := &EvalReq{
+		Config: map[string]any{"static_field": "keep"},
+		PendingExprs: map[string]string{
+			"instance_name":      `"cvm-${tencentcloud_security_group.sg.id}"`,
+			"security_group_ids": `["sg-keep", tencentcloud_security_group.sg.id]`,
+			"tags":               `{ env = "prod", sg = tencentcloud_security_group.sg.id }`,
+			"desc":               `tencentcloud_security_group.sg.name`,
+			"nested_attr":        `tencentcloud_security_group.sg.ext.env`,
+			"nested_idx":         `tencentcloud_security_group.sg.ids[0]`,
+			"cond_val":           `tencentcloud_security_group.sg.ready ? "yes" : "no"`,
+		},
+		DependencyStates: map[string]map[string]any{
+			"tencentcloud_security_group.sg": {
+				"id":    specialvalue.NewUnknown(),
+				"name":  "web-sg",
+				"ext":   specialvalue.NewUnknown(),
+				"ids":   specialvalue.NewUnknown(),
+				"ready": specialvalue.NewUnknown(),
+			},
+		},
+	}
+
+	res, err := NewParser().EvalBlock(req)
+	require.NoError(t, err)
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["instance_name"])
+	assert.Equal(t, []any{"sg-keep", specialvalue.NewUnknown()}, res.Config["security_group_ids"])
+	assert.Equal(t, map[string]any{"env": "prod", "sg": specialvalue.NewUnknown()}, res.Config["tags"])
+	assert.Equal(t, "web-sg", res.Config["desc"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["nested_attr"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["nested_idx"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["cond_val"])
+	assert.Equal(t, []string{
+		"cond_val",
+		"instance_name",
+		"nested_attr",
+		"nested_idx",
+		"security_group_ids[1]",
+		"tags.sg",
+	}, res.UnknownPaths)
+}
+
+func TestParser_EvalBlock_BuiltinFunctionsWithUnknown(t *testing.T) {
+	req := &EvalReq{
+		Config: map[string]any{},
+		PendingExprs: map[string]string{
+			"idx_unk":            `index(["sg-a", tencentcloud_security_group.sg.id], "sg-b")`,
+			"idx_hit":            `index(["sg-a", tencentcloud_security_group.sg.id], "sg-a")`,
+			"idx_unk_before_hit": `index([tencentcloud_security_group.sg.id, "sg-b"], "sg-b")`,
+			"idx_list":           `index(tencentcloud_security_group.sg.ids, "sg-a")`,
+			"len_list":           `length(["sg-a", tencentcloud_security_group.sg.id])`,
+			"len_unk":            `length(tencentcloud_security_group.sg.id)`,
+			"len_set_unk":        `length(toset(["sg-a", tencentcloud_security_group.sg.id]))`,
+			"can_unk":            `can(tencentcloud_security_group.sg.id)`,
+			"can_ok":             `can("known")`,
+			"try_unk":            `try(tencentcloud_security_group.sg.id, "fallback")`,
+		},
+		DependencyStates: map[string]map[string]any{
+			"tencentcloud_security_group.sg": {
+				"id":  specialvalue.NewUnknown(),
+				"ids": specialvalue.NewUnknown(),
+			},
+		},
+	}
+
+	res, err := NewParser().EvalBlock(req)
+	require.NoError(t, err)
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["idx_unk"])
+	assert.Equal(t, int64(0), res.Config["idx_hit"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["idx_unk_before_hit"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["idx_list"])
+	assert.Equal(t, int64(2), res.Config["len_list"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["len_unk"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["len_set_unk"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["can_unk"])
+	assert.Equal(t, true, res.Config["can_ok"])
+	assert.Equal(t, specialvalue.NewUnknown(), res.Config["try_unk"])
+	assert.Equal(t, []string{
+		"can_unk",
+		"idx_list",
+		"idx_unk",
+		"idx_unk_before_hit",
+		"len_set_unk",
+		"len_unk",
+		"try_unk",
+	}, res.UnknownPaths)
+}
+
+func TestParser_EvalBlock_EmptyPendingExprsWithNestedUnknown(t *testing.T) {
+	cases := []struct {
+		name         string
+		pendingExprs map[string]string
+	}{
+		{name: "nil PendingExprs", pendingExprs: nil},
+		{name: "empty PendingExprs map", pendingExprs: map[string]string{}},
+	}
+
+	parser := NewParser()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &EvalReq{
+				Config: map[string]any{
+					"top_unknown": specialvalue.NewUnknown(),
+					"tags": map[string]any{
+						"env": "prod",
+						"sg":  specialvalue.NewUnknown(),
+					},
+					"ids": []any{"sg-keep", specialvalue.NewUnknown()},
+					"disks": []map[string]any{
+						{"id": specialvalue.NewUnknown(), "size": 50},
+					},
+				},
+				PendingExprs: tc.pendingExprs,
+			}
+
+			res, err := parser.EvalBlock(req)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			assert.Equal(t, []string{
+				"disks[0].id",
+				"ids[1]",
+				"tags.sg",
+				"top_unknown",
+			}, res.UnknownPaths)
+
+			// 验证修改返回 res.Config 不会污染原始 req.Config（含嵌套容器与 unknown 标记对象）。
+			res.Config["top_unknown"] = "mutated"
+			resTags := res.Config["tags"].(map[string]any)
+			resTags["env"] = "dev"
+			resTags["sg"].(map[string]any)["extra"] = "polluted"
+			res.Config["ids"].([]any)[0] = "sg-mutated"
+			res.Config["disks"].([]map[string]any)[0]["size"] = 999
+
+			assert.Equal(t, specialvalue.NewUnknown(), req.Config["top_unknown"])
+			origTags := req.Config["tags"].(map[string]any)
+			assert.Equal(t, "prod", origTags["env"])
+			assert.Equal(t, specialvalue.NewUnknown(), origTags["sg"])
+			assert.Equal(t, "sg-keep", req.Config["ids"].([]any)[0])
+			assert.Equal(t, 50, req.Config["disks"].([]map[string]any)[0]["size"])
+		})
+	}
+}
+
+func TestParser_EvalBlock_RejectMalformedAndForgedReservedKey(t *testing.T) {
+	cases := []struct {
+		name string
+		req  *EvalReq
+	}{
+		{
+			name: "malformed special value in DependencyStates",
+			req: &EvalReq{
+				Config:       map[string]any{},
+				PendingExprs: map[string]string{"x": "tencentcloud_vpc.v.id"},
+				DependencyStates: map[string]map[string]any{
+					"tencentcloud_vpc.v": {"id": map[string]any{constant.IaCSpecialValueKey: "bad"}},
+				},
+			},
+		},
+		{
+			name: "malformed special value with extra key in Config",
+			req: &EvalReq{
+				Config: map[string]any{"x": map[string]any{constant.IaCSpecialValueKey: "unknown", "extra": 1}},
+			},
+		},
+		{
+			name: "forged reserved key literal in pending expression",
+			req: &EvalReq{
+				Config:           map[string]any{},
+				PendingExprs:     map[string]string{"x": `{ "__hcm_special__" = "unknown" }`},
+				DependencyStates: map[string]map[string]any{},
+			},
+		},
+		{
+			name: "forged reserved key via jsondecode in pending expression",
+			req: &EvalReq{
+				Config:           map[string]any{},
+				PendingExprs:     map[string]string{"x": `jsondecode("{\"__hcm_special__\":\"unknown\"}")`},
+				DependencyStates: map[string]map[string]any{},
+			},
+		},
+		{
+			name: "index not found when all elements known",
+			req: &EvalReq{
+				Config:           map[string]any{},
+				PendingExprs:     map[string]string{"x": `index(["sg-a", "sg-b"], "sg-c")`},
+				DependencyStates: map[string]map[string]any{},
+			},
+		},
+	}
+
+	parser := NewParser()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := parser.EvalBlock(tc.req)
+			assert.Error(t, err)
+			assert.Nil(t, res)
+		})
+	}
+}
+
+func TestParser_EvalBlock_MapPathsWithUnknown(t *testing.T) {
+	req := &EvalReq{
+		Config: map[string]any{
+			"tags": map[string]any{
+				"app.k8s.io/name": nil,
+				"static":          "ok",
+			},
+			"items": []any{
+				map[string]any{"val": nil},
+			},
+		},
+		PendingExprs: map[string]string{
+			`tags["app.k8s.io/name"]`: "tencentcloud_vpc.main.id",
+			`items[0]["val"]`:         `"prefix-${tencentcloud_vpc.main.id}"`,
+		},
+		DependencyStates: map[string]map[string]any{
+			"tencentcloud_vpc.main": {"id": specialvalue.NewUnknown()},
+		},
+	}
+
+	res, err := NewParser().EvalBlock(req)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"tags": map[string]any{
+			"app.k8s.io/name": specialvalue.NewUnknown(),
+			"static":          "ok",
+		},
+		"items": []any{
+			map[string]any{"val": specialvalue.NewUnknown()},
+		},
+	}, res.Config)
+	assert.Equal(t, []string{"items[0].val", "tags.app.k8s.io/name"}, res.UnknownPaths)
 }

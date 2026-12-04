@@ -26,6 +26,7 @@ import (
 
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/iac/iacstate"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacparser"
 	cvt "hcm/pkg/tools/converter"
 	"hcm/pkg/tools/maps"
@@ -112,7 +113,7 @@ func evalReplaceTriggeredBy(prior *iacstate.StateObject, lifecycle *iacparser.Li
 // checkReplaceTriggerHit 判断单个上游目标是否触发重建：
 //   - 上游本身是新建或发生替换（ReplacePaths / TriggeredBy 非空）：直接触发；
 //   - 引用整实例（如 tencentcloud_vpc.main）：看上游 HasDiff 是否为 true；
-//   - 引用具体属性（如 tencentcloud_vpc.main.id）：属性在 UnknownPaths 中，或新旧状态值不同时触发。
+//   - 引用具体属性（如 tencentcloud_vpc.main.id）：上游 PlannedState 中该属性本身、上层路径或嵌套值含unknown，或新旧状态值不同时触发。
 func checkReplaceTriggerHit(up *UpstreamPlanInfo, attrSteps []string) (bool, error) {
 	if up.Prior == nil || len(up.Result.ReplacePaths) > 0 || len(up.Result.TriggeredBy) > 0 {
 		return true, nil
@@ -120,13 +121,12 @@ func checkReplaceTriggerHit(up *UpstreamPlanInfo, attrSteps []string) (bool, err
 	if len(attrSteps) == 0 {
 		return up.Result.HasDiff != nil && cvt.PtrToVal(up.Result.HasDiff), nil
 	}
-	attrPath := strings.Join(attrSteps, ".")
-	if matchesUnknownPath(attrPath, up.Result.UnknownPaths) {
-		return true, nil
-	}
-	plannedVal, plannedOK, err := lookupPathValue(up.Result.PlannedState, attrSteps)
+	plannedVal, plannedOK, isUnknown, err := lookupPathValueWithUnknown(up.Result.PlannedState, attrSteps)
 	if err != nil {
 		return false, err
+	}
+	if isUnknown {
+		return true, nil
 	}
 	priorVal, priorOK, err := lookupPathValue(up.Prior.State, attrSteps)
 	if err != nil {
@@ -141,17 +141,32 @@ func checkReplaceTriggerHit(up *UpstreamPlanInfo, attrSteps []string) (bool, err
 	return !deepEqualJSON(plannedVal, priorVal), nil
 }
 
-// matchesUnknownPath 判断属性路径是否命中 unknown 列表（支持精确匹配和父子前缀匹配，如 tags 命中 tags.0.value）。
-func matchesUnknownPath(attrPath string, unknownPaths []string) bool {
-	for _, u := range unknownPaths {
-		if u == "" {
-			continue
-		}
-		if attrPath == u || strings.HasPrefix(attrPath, u+".") || strings.HasPrefix(u, attrPath+".") {
-			return true
-		}
+// lookupPathValueWithUnknown 按路径段从嵌套的 map/slice 中取值，并检查目标本身、上层路径或嵌套值是否含 unknown。
+func lookupPathValueWithUnknown(root map[string]any, segs []string) (any, bool, bool, error) {
+	if root == nil || len(segs) == 0 {
+		return nil, false, false, nil
 	}
-	return false
+	var cur any = root
+	for _, seg := range segs {
+		if specialvalue.IsUnknown(cur) {
+			return nil, true, true, nil
+		}
+		if cur == nil {
+			return nil, false, false, nil
+		}
+		next, exists, err := stepLookup(cur, seg)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if !exists {
+			return nil, false, false, nil
+		}
+		cur = next
+	}
+	if specialvalue.IsUnknown(cur) || specialvalue.ContainsUnknown(cur) {
+		return cur, true, true, nil
+	}
+	return cur, true, false, nil
 }
 
 // splitValidateDotPath 把点号路径拆成段切片（如 "tags.0.key" -> ["tags", "0", "key"]），拒绝空段和带首尾空格的段。
@@ -210,13 +225,19 @@ func stepLookup(cur any, seg string) (any, bool, error) {
 	}
 }
 
-// setPathValue 按路径段往嵌套 map/slice 写值，中间缺失的 map 层级会自动补建。
+// setPathValue 按路径段往嵌套 map/slice 写值，中间缺失的 map 层级会自动补建；上层路径为 unknown 时直接跳过。
 func setPathValue(root map[string]any, segs []string, val any) error {
 	var cur any = root
 	for i := 0; i < len(segs)-1; i++ {
+		if specialvalue.IsUnknown(cur) {
+			return nil
+		}
 		next, err := stepOrCreateContainer(cur, segs[i])
 		if err != nil {
 			return err
+		}
+		if specialvalue.IsUnknown(next) {
+			return nil
 		}
 		cur = next
 	}
@@ -259,18 +280,21 @@ func stepOrCreateContainer(cur any, seg string) (any, error) {
 	}
 }
 
-// deletePathValue 按路径段删除目标键；中间路径不存在时直接返回，slice 节点不改变切片长度。
+// deletePathValue 按路径段删除目标键；中间路径不存在或上层路径为 unknown 时直接跳过，slice 节点不改变切片长度。
 func deletePathValue(root map[string]any, segs []string) error {
 	if root == nil || len(segs) == 0 {
 		return nil
 	}
 	var cur any = root
 	for i := 0; i < len(segs)-1; i++ {
+		if specialvalue.IsUnknown(cur) {
+			return nil
+		}
 		next, exists, err := stepLookup(cur, segs[i])
 		if err != nil {
 			return err
 		}
-		if !exists || next == nil {
+		if !exists || next == nil || specialvalue.IsUnknown(next) {
 			return nil
 		}
 		cur = next

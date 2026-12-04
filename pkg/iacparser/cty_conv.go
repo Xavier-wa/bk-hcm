@@ -28,21 +28,87 @@ import (
 	"strconv"
 	"strings"
 
+	"hcm/pkg/criteria/constant"
+	"hcm/pkg/iac/specialvalue"
 	cvt "hcm/pkg/tools/converter"
 	"hcm/pkg/tools/maps"
 
 	"github.com/zclconf/go-cty/cty"
 )
 
-// goToCty 把外部传入的 Go 值转成 HCL 求值需要的 cty.Value。
-//
-// 举例：
-//   - nil -> cty.NullVal(cty.DynamicPseudoType)
-//   - "ap-guangzhou" -> cty.StringVal("ap-guangzhou")
-//   - 213 或 float64(213) -> cty.NumberIntVal(213)
-//   - []any{"a", 1} -> cty.TupleVal
-//   - map[string]any{"k": "v"} -> cty.ObjectVal
-func goToCty(val any) (cty.Value, error) {
+// checkNoReservedKey 递归检查外部输入的 Go 数据结构中不包含系统保留键 constant.IaCSpecialValueKey。
+func checkNoReservedKey(path string, v any) error {
+	switch cur := v.(type) {
+	case map[string]any:
+		for k, child := range cur {
+			if k == constant.IaCSpecialValueKey {
+				return fmt.Errorf("%s: reserved key %q is not allowed", path, constant.IaCSpecialValueKey)
+			}
+			if err := checkNoReservedKey(joinDotPath(path, k), child); err != nil {
+				return err
+			}
+		}
+	case map[string]string:
+		if _, exists := cur[constant.IaCSpecialValueKey]; exists {
+			return fmt.Errorf("%s: reserved key %q is not allowed", path, constant.IaCSpecialValueKey)
+		}
+	case []any:
+		for i, item := range cur {
+			if err := checkNoReservedKey(fmt.Sprintf("%s[%d]", path, i), item); err != nil {
+				return err
+			}
+		}
+	case []map[string]any:
+		for i, item := range cur {
+			if err := checkNoReservedKey(fmt.Sprintf("%s[%d]", path, i), item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateCtyNoReservedKey 递归检查静态求值产出的 cty.Value 中不包含保留键 constant.IaCSpecialValueKey。
+func validateCtyNoReservedKey(val cty.Value) error {
+	if val == cty.NilVal || !val.IsKnown() || val.IsNull() {
+		return nil
+	}
+	ty := val.Type()
+	if ty.IsObjectType() || ty.IsMapType() {
+		if !val.Length().IsKnown() {
+			return nil
+		}
+		it := val.ElementIterator()
+		for it.Next() {
+			kVal, vVal := it.Element()
+			if kVal.IsKnown() && kVal.AsString() == constant.IaCSpecialValueKey {
+				return fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+			}
+			if err := validateCtyNoReservedKey(vVal); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if ty.IsTupleType() || ty.IsListType() || ty.IsSetType() {
+		if !val.Length().IsKnown() {
+			return nil
+		}
+		it := val.ElementIterator()
+		for it.Next() {
+			_, elem := it.Element()
+			if err := validateCtyNoReservedKey(elem); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// goToCty 把 Go 值转成 HCL 求值需要的 cty.Value；
+// allowUnknown 为 true 时仅允许合法 unknown 标记对象转为 cty.DynamicVal，
+// 其余包含保留键 constant.IaCSpecialValueKey 的 map 一律报错。
+func goToCty(val any, allowUnknown bool) (cty.Value, error) {
 	if val == nil {
 		return cty.NullVal(cty.DynamicPseudoType), nil
 	}
@@ -67,7 +133,7 @@ func goToCty(val any) (cty.Value, error) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number, *int64:
 		return goNumericToCty(v)
 	default:
-		return goCollectionToCty(v)
+		return goCollectionToCty(v, allowUnknown)
 	}
 }
 
@@ -126,10 +192,10 @@ func goFloat64ToCty(v float64) cty.Value {
 }
 
 // goCollectionToCty 把 Go 切片或 map 转成 cty.Tuple 或 cty.Object。
-func goCollectionToCty(val any) (cty.Value, error) {
+func goCollectionToCty(val any, allowUnknown bool) (cty.Value, error) {
 	switch v := val.(type) {
 	case []any:
-		return sliceAnyToCtyTuple(v)
+		return sliceAnyToCtyTuple(v, allowUnknown)
 	case []string:
 		elems := make([]cty.Value, len(v))
 		for i, s := range v {
@@ -139,7 +205,7 @@ func goCollectionToCty(val any) (cty.Value, error) {
 	case []map[string]any:
 		elems := make([]cty.Value, len(v))
 		for i, m := range v {
-			cv, err := mapAnyToCtyObject(m)
+			cv, err := mapAnyToCtyObject(m, allowUnknown)
 			if err != nil {
 				return cty.NilVal, err
 			}
@@ -147,8 +213,11 @@ func goCollectionToCty(val any) (cty.Value, error) {
 		}
 		return cty.TupleVal(elems), nil
 	case map[string]any:
-		return mapAnyToCtyObject(v)
+		return mapAnyToCtyObject(v, allowUnknown)
 	case map[string]string:
+		if _, exists := v[constant.IaCSpecialValueKey]; exists {
+			return cty.NilVal, fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+		}
 		obj := make(map[string]cty.Value, len(v))
 		for k, s := range v {
 			obj[k] = cty.StringVal(s)
@@ -160,13 +229,13 @@ func goCollectionToCty(val any) (cty.Value, error) {
 }
 
 // sliceAnyToCtyTuple 把 []any 递归转成 cty.Tuple，支持切片里混放不同类型元素。
-func sliceAnyToCtyTuple(s []any) (cty.Value, error) {
+func sliceAnyToCtyTuple(s []any, allowUnknown bool) (cty.Value, error) {
 	if len(s) == 0 {
 		return cty.EmptyTupleVal, nil
 	}
 	elems := make([]cty.Value, len(s))
 	for i, item := range s {
-		cv, err := goToCty(item)
+		cv, err := goToCty(item, allowUnknown)
 		if err != nil {
 			return cty.NilVal, err
 		}
@@ -176,13 +245,21 @@ func sliceAnyToCtyTuple(s []any) (cty.Value, error) {
 }
 
 // mapAnyToCtyObject 把 map[string]any 递归转成 cty.Object。
-func mapAnyToCtyObject(m map[string]any) (cty.Value, error) {
+// 遇到保留键 constant.IaCSpecialValueKey 时，仅当 allowUnknown 为 true 且是合法 unknown 标记对象才转为 cty.DynamicVal，
+// 其余一律报错。
+func mapAnyToCtyObject(m map[string]any, allowUnknown bool) (cty.Value, error) {
+	if _, exists := m[constant.IaCSpecialValueKey]; exists {
+		if allowUnknown && specialvalue.IsUnknown(m) {
+			return cty.DynamicVal, nil
+		}
+		return cty.NilVal, fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+	}
 	if len(m) == 0 {
 		return cty.EmptyObjectVal, nil
 	}
 	obj := make(map[string]cty.Value, len(m))
 	for k, item := range m {
-		cv, err := goToCty(item)
+		cv, err := goToCty(item, allowUnknown)
 		if err != nil {
 			return cty.NilVal, err
 		}
@@ -191,17 +268,14 @@ func mapAnyToCtyObject(m map[string]any) (cty.Value, error) {
 	return cty.ObjectVal(obj), nil
 }
 
-// ctyToGo 把求值后的 cty.Value 转回普通的 Go 原生类型，方便直接做 JSON 序列化。
-//
-// 举例：
-//   - cty.NullVal -> nil
-//   - cty.StringVal("vpc-123") -> "vpc-123"
-//   - cty.NumberIntVal(213) -> int64(213)
-//   - cty.NumberFloatVal(3.14) -> float64(3.14)
-//   - Tuple / List / Set -> []any
-//   - Object / Map -> map[string]any
-func ctyToGo(val cty.Value) (any, error) {
+// ctyToGo 把求值后的 cty.Value 转回 Go 类型；
+// allowUnknown 为 true 时将未知值转为协议 unknown 标记对象，为 false 时遇到未知值报错；
+// 转换对象/Map 时拦截保留键 constant.IaCSpecialValueKey。
+func ctyToGo(val cty.Value, allowUnknown bool) (any, error) {
 	if !val.IsKnown() {
+		if allowUnknown {
+			return specialvalue.NewUnknown(), nil
+		}
 		return nil, fmt.Errorf("cannot convert unknown cty.Value to Go value")
 	}
 	if val.IsNull() {
@@ -216,9 +290,9 @@ func ctyToGo(val cty.Value) (any, error) {
 	case ty == cty.Number:
 		return ctyNumberToGo(val), nil
 	case ty.IsTupleType() || ty.IsListType() || ty.IsSetType():
-		return ctySequenceToGoSlice(val)
+		return ctySequenceToGoSlice(val, allowUnknown)
 	case ty.IsObjectType() || ty.IsMapType():
-		return ctyMappingToGoMap(val)
+		return ctyMappingToGoMap(val, allowUnknown)
 	default:
 		return nil, fmt.Errorf("unsupported cty.Type %s", ty.FriendlyName())
 	}
@@ -236,8 +310,14 @@ func ctyNumberToGo(val cty.Value) any {
 	return f64
 }
 
-// ctySequenceToGoSlice 把 cty 的列表、元组或集合转成 []any。
-func ctySequenceToGoSlice(val cty.Value) ([]any, error) {
+// ctySequenceToGoSlice 把 cty 的列表、元组或集合转成 []any；含未知元素的 Set 整体转为协议 unknown。
+func ctySequenceToGoSlice(val cty.Value, allowUnknown bool) (any, error) {
+	if !val.Length().IsKnown() {
+		if allowUnknown {
+			return specialvalue.NewUnknown(), nil
+		}
+		return nil, fmt.Errorf("cannot convert unknown-length collection to Go slice")
+	}
 	length := val.LengthInt()
 	if length == 0 {
 		return []any{}, nil
@@ -246,7 +326,7 @@ func ctySequenceToGoSlice(val cty.Value) ([]any, error) {
 	it := val.ElementIterator()
 	for it.Next() {
 		_, elemVal := it.Element()
-		gv, err := ctyToGo(elemVal)
+		gv, err := ctyToGo(elemVal, allowUnknown)
 		if err != nil {
 			return nil, err
 		}
@@ -255,8 +335,14 @@ func ctySequenceToGoSlice(val cty.Value) ([]any, error) {
 	return res, nil
 }
 
-// ctyMappingToGoMap 把 cty 的 Object 或 Map 转成 map[string]any。
-func ctyMappingToGoMap(val cty.Value) (map[string]any, error) {
+// ctyMappingToGoMap 把 cty 的 Object 或 Map 转成 map[string]any，并拦截任意表达式自造保留键 constant.IaCSpecialValueKey。
+func ctyMappingToGoMap(val cty.Value, allowUnknown bool) (any, error) {
+	if !val.Length().IsKnown() {
+		if allowUnknown {
+			return specialvalue.NewUnknown(), nil
+		}
+		return nil, fmt.Errorf("cannot convert unknown-length map to Go map")
+	}
 	length := val.LengthInt()
 	if length == 0 {
 		return map[string]any{}, nil
@@ -265,11 +351,21 @@ func ctyMappingToGoMap(val cty.Value) (map[string]any, error) {
 	it := val.ElementIterator()
 	for it.Next() {
 		kVal, vVal := it.Element()
-		gv, err := ctyToGo(vVal)
+		if !kVal.IsKnown() {
+			if allowUnknown {
+				return specialvalue.NewUnknown(), nil
+			}
+			return nil, fmt.Errorf("cannot convert unknown map key to Go map")
+		}
+		key := kVal.AsString()
+		if key == constant.IaCSpecialValueKey {
+			return nil, fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+		}
+		gv, err := ctyToGo(vVal, allowUnknown)
 		if err != nil {
 			return nil, err
 		}
-		res[kVal.AsString()] = gv
+		res[key] = gv
 	}
 	return res, nil
 }
@@ -339,6 +435,9 @@ func ctyMapToHCLString(val cty.Value) (string, error) {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
+		if k == constant.IaCSpecialValueKey {
+			return "", fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+		}
 		s, err := ctyValueToHCLString(elemMap[k])
 		if err != nil {
 			return "", err

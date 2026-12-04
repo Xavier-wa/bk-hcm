@@ -38,9 +38,11 @@ import (
 	iacplugin "hcm/cmd/hc-service/logics/iac-plugin"
 	coreplugin "hcm/pkg/api/core/plugin"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/dal/table/types"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/thirdparty/api-gateway/plugin"
@@ -137,7 +139,16 @@ func buildTestRouteContext(pubPEM string, props map[string]any) *testPluginFixtu
 				"bkcmdb_host": {Block: buildCMDBHostBlock()},
 			},
 			DataSourceSchemas: map[string]*tfjson.Schema{
-				"bkcmdb_biz": {Block: &tfjson.SchemaBlock{}},
+				"bkcmdb_biz": {
+					Block: &tfjson.SchemaBlock{
+						Attributes: map[string]*tfjson.SchemaAttribute{
+							"name":              {AttributeType: cty.String, Optional: true},
+							"security_group_id": {AttributeType: cty.String, Optional: true},
+							"bk_biz_id":         {AttributeType: cty.Number, Computed: true},
+							"vpc_id":            {AttributeType: cty.String, Optional: true, Computed: true},
+						},
+					},
+				},
 			},
 		},
 	}
@@ -164,6 +175,17 @@ func TestComposeProposedState_PositiveAndRecompute(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Nil(t, delState)
 
+	// Create (priorState == nil) -> computed & unset optional+computed become unknown, pure optional stays nil
+	createProposed, err := iacplugin.ComposeProposedState(block, nil, map[string]any{"bk_biz_id": 213}, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"bk_biz_id":    213,
+		"bk_cloud_id":  specialvalue.NewUnknown(),
+		"bk_module_id": specialvalue.NewUnknown(),
+		"operator":     nil,
+		"bk_host_id":   specialvalue.NewUnknown(),
+	}, createProposed)
+
 	// AC-009: Update with 4 attribute categories + recompute=["bk_module_id"]
 	prior := map[string]any{
 		"bk_biz_id":    213,
@@ -178,7 +200,7 @@ func TestComposeProposedState_PositiveAndRecompute(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"bk_biz_id":    213,
 		"bk_cloud_id":  0,
-		"bk_module_id": nil,
+		"bk_module_id": specialvalue.NewUnknown(),
 		"operator":     nil,
 		"bk_host_id":   10086,
 	}, proposed)
@@ -301,8 +323,7 @@ func buildNestedResourceBlock() *tfjson.SchemaBlock {
 	}
 }
 
-func TestComposeProposedState_NestedBlocksAndRecompute(t *testing.T) {
-	block := buildNestedResourceBlock()
+func buildNestedPriorAndCfg() (map[string]any, map[string]any) {
 	prior := map[string]any{
 		"id":            "ins-10001",
 		"instance_name": "web-prod-01",
@@ -351,6 +372,12 @@ func TestComposeProposedState_NestedBlocksAndRecompute(t *testing.T) {
 			"app.k8s.io/instance": map[string]any{"value": "web-v2"},
 		},
 	}
+	return prior, cfg
+}
+
+func TestComposeProposedState_NestedBlocksAndRecompute(t *testing.T) {
+	block := buildNestedResourceBlock()
+	prior, cfg := buildNestedPriorAndCfg()
 
 	recompute := []string{
 		"forward_balancer_ids[0].kms_key_id",
@@ -375,7 +402,7 @@ func TestComposeProposedState_NestedBlocksAndRecompute(t *testing.T) {
 			map[string]any{
 				"load_balancer_id": "lb-01",
 				"rule_id":          "loc-01",
-				"kms_key_id":       nil,
+				"kms_key_id":       specialvalue.NewUnknown(),
 				"attachment_id":    "att-01",
 				"target_attribute": []any{
 					map[string]any{"port": 80, "weight": 10, "target_id": "tgt-01"},
@@ -383,17 +410,17 @@ func TestComposeProposedState_NestedBlocksAndRecompute(t *testing.T) {
 			},
 			map[string]any{
 				"load_balancer_id": "lb-02",
-				"rule_id":          nil,
-				"kms_key_id":       nil,
-				"attachment_id":    nil,
+				"rule_id":          specialvalue.NewUnknown(),
+				"kms_key_id":       specialvalue.NewUnknown(),
+				"attachment_id":    specialvalue.NewUnknown(),
 				"target_attribute": []any{
-					map[string]any{"port": 8080, "weight": 20, "target_id": nil},
+					map[string]any{"port": 8080, "weight": 20, "target_id": specialvalue.NewUnknown()},
 				},
 			},
 		},
 		"labels_map": map[string]any{
 			"env":                 map[string]any{"value": "staging", "tag_id": "tag-01"},
-			"app.k8s.io/instance": map[string]any{"value": "web-v2", "tag_id": nil},
+			"app.k8s.io/instance": map[string]any{"value": "web-v2", "tag_id": specialvalue.NewUnknown()},
 		},
 	}, proposed)
 }
@@ -439,20 +466,28 @@ func TestComposeProposedState_ListToMapWildcardRecompute(t *testing.T) {
 	}
 
 	// List 通配 + Map 通配：命中所有列表项下所有 map key 的 tag_id
-	proposedAll, err := iacplugin.ComposeProposedState(block, prior, cfg, []string{"forward_balancer_ids.labels_map.tag_id"})
+	proposedAll, err := iacplugin.ComposeProposedState(block, prior, cfg,
+		[]string{"forward_balancer_ids.labels_map.tag_id"})
 	assert.NoError(t, err)
 	balancers := proposedAll["forward_balancer_ids"].([]any)
-	assert.Nil(t, balancers[0].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
-	assert.Nil(t, balancers[0].(map[string]any)["labels_map"].(map[string]any)["team"].(map[string]any)["tag_id"])
-	assert.Nil(t, balancers[1].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
+	assert.Equal(t, specialvalue.NewUnknown(),
+		balancers[0].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
+	assert.Equal(t, specialvalue.NewUnknown(),
+		balancers[0].(map[string]any)["labels_map"].(map[string]any)["team"].(map[string]any)["tag_id"])
+	assert.Equal(t, specialvalue.NewUnknown(),
+		balancers[1].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
 
 	// List 通配 + Map 精确含 '.' key：仅命中 env.prod，保留 team
-	proposedDotKey, err := iacplugin.ComposeProposedState(block, prior, cfg, []string{`forward_balancer_ids.labels_map["env.prod"].tag_id`})
+	proposedDotKey, err := iacplugin.ComposeProposedState(block, prior, cfg,
+		[]string{`forward_balancer_ids.labels_map["env.prod"].tag_id`})
 	assert.NoError(t, err)
 	balancers2 := proposedDotKey["forward_balancer_ids"].([]any)
-	assert.Nil(t, balancers2[0].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
-	assert.Equal(t, "t-0-2", balancers2[0].(map[string]any)["labels_map"].(map[string]any)["team"].(map[string]any)["tag_id"])
-	assert.Nil(t, balancers2[1].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
+	assert.Equal(t, specialvalue.NewUnknown(),
+		balancers2[0].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
+	assert.Equal(t, "t-0-2",
+		balancers2[0].(map[string]any)["labels_map"].(map[string]any)["team"].(map[string]any)["tag_id"])
+	assert.Equal(t, specialvalue.NewUnknown(),
+		balancers2[1].(map[string]any)["labels_map"].(map[string]any)["env.prod"].(map[string]any)["tag_id"])
 }
 
 func TestComposeProposedState_NestedNegativeValidation(t *testing.T) {
@@ -552,19 +587,28 @@ func TestComposeProposedState_NestedNegativeValidation(t *testing.T) {
 }
 
 type mockSouthbound struct {
-	mu           sync.Mutex
-	refreshCalls int32
-	applyCalls   int32
-	planCalls    int32
-	lastLaunch   string
-	lastApplyReq *plugin.ApplyReq
-	lastPlanReq  *plugin.PlanReq
-	refreshState map[string]any
-	refreshErr   error
-	applyData    *plugin.ApplyData
-	applyErr     error
-	planData     *plugin.PlanData
-	planErr      error
+	mu             sync.Mutex
+	refreshCalls   int32
+	applyCalls     int32
+	planCalls      int32
+	validateCalls  int32
+	readDataCalls  int32
+	lastLaunch     string
+	lastApplyReq   *plugin.ApplyReq
+	lastPlanReq    *plugin.PlanReq
+	refreshState   map[string]any
+	refreshErr     error
+	applyData      *plugin.ApplyData
+	applyErr       error
+	planData       *plugin.PlanData
+	planErr        error
+	validateData   *plugin.ValidateData
+	validateErr    error
+	getResultData  *plugin.ApplyData
+	stopData       *plugin.ApplyData
+	importData     *plugin.StateData
+	readDataResult *plugin.StateData
+	listData       *plugin.ListData
 }
 
 func (m *mockSouthbound) Health(_ *kit.Kit) (*plugin.HealthData, error) {
@@ -588,14 +632,22 @@ func (m *mockSouthbound) Apply(_ *kit.Kit, req *plugin.ApplyReq) (*plugin.ApplyD
 func (m *mockSouthbound) GetResult(_ *kit.Kit, req *plugin.GetResultReq) (*plugin.ApplyData, error) {
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data := m.getResultData
 	m.mu.Unlock()
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded, ApplyID: req.ApplyID}, nil
 }
 
 func (m *mockSouthbound) Stop(_ *kit.Kit, req *plugin.StopReq) (*plugin.ApplyData, error) {
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data := m.stopData
 	m.mu.Unlock()
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusFailed, Message: "stopped"}, nil
 }
 
@@ -610,18 +662,31 @@ func (m *mockSouthbound) Plan(_ *kit.Kit, req *plugin.PlanReq) (*plugin.PlanData
 }
 
 func (m *mockSouthbound) Validate(_ *kit.Kit, req *plugin.ValidateReq) (*plugin.ValidateData, error) {
+	atomic.AddInt32(&m.validateCalls, 1)
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data, err := m.validateData, m.validateErr
 	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.ValidateData{
-		Diagnostics: []plugin.Diagnostic{{Message: "invalid field", Path: []plugin.PathStep{plugin.NewAttributeStep("bk_biz_id")}}},
+		Diagnostics: []plugin.Diagnostic{{Message: "invalid field",
+			Path: []plugin.PathStep{plugin.NewAttributeStep("bk_biz_id")}}},
 	}, nil
 }
 
 func (m *mockSouthbound) Import(_ *kit.Kit, req *plugin.ImportReq) (*plugin.StateData, error) {
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data := m.importData
 	m.mu.Unlock()
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.StateData{State: map[string]any{"import_id": req.ImportID}}, nil
 }
 
@@ -638,16 +703,25 @@ func (m *mockSouthbound) Refresh(_ *kit.Kit, req *plugin.RefreshReq) (*plugin.St
 }
 
 func (m *mockSouthbound) ReadData(_ *kit.Kit, req *plugin.ReadDataReq) (*plugin.StateData, error) {
+	atomic.AddInt32(&m.readDataCalls, 1)
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data := m.readDataResult
 	m.mu.Unlock()
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.StateData{State: map[string]any{"biz_id": 213}}, nil
 }
 
 func (m *mockSouthbound) List(_ *kit.Kit, req *plugin.ListReq) (*plugin.ListData, error) {
 	m.mu.Lock()
 	m.lastLaunch = req.LaunchConfig
+	data := m.listData
 	m.mu.Unlock()
+	if data != nil {
+		return data, nil
+	}
 	return &plugin.ListData{Items: []plugin.ListItem{{ImportID: "1"}}}, nil
 }
 
@@ -662,8 +736,9 @@ func TestExecutor_DriftDetectionShortCircuitAndConvertToCreate(t *testing.T) {
 	routeCtx := buildTestRouteContext(pubPEM, map[string]any{"token": "tok_123"})
 	sb := &mockSouthbound{
 		refreshState: nil,
-		applyData:    &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded, State: map[string]any{"bk_host_id": 1}},
-		planData:     &plugin.PlanData{State: map[string]any{"bk_host_id": nil}, ReplacePaths: []string{}},
+		applyData: &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded,
+			State: map[string]any{"bk_host_id": 1}},
+		planData: &plugin.PlanData{State: map[string]any{"bk_host_id": nil}, ReplacePaths: []string{}},
 	}
 	exec := newTestExecutor(sb)
 	kt := kit.New()
@@ -699,8 +774,8 @@ func TestExecutor_DriftDetectionShortCircuitAndConvertToCreate(t *testing.T) {
 	assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, updExecRes.Status)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&sb.applyCalls))
 	assert.Nil(t, sb.lastApplyReq.PriorState)
-	assert.Nil(t, sb.lastApplyReq.ProposedState["bk_cloud_id"])
-	assert.Nil(t, sb.lastApplyReq.ProposedState["bk_host_id"])
+	assert.Equal(t, specialvalue.NewUnknown(), sb.lastApplyReq.ProposedState["bk_cloud_id"])
+	assert.Equal(t, specialvalue.NewUnknown(), sb.lastApplyReq.ProposedState["bk_host_id"])
 	decrypted := decryptLaunchConfig(t, priv, sb.lastLaunch)
 	assert.Equal(t, "tok_123", decrypted["token"])
 }
@@ -745,17 +820,23 @@ func TestExecutor_FailedApplyPreservesRefreshedStateAndAllEndpoints(t *testing.T
 	assert.NoError(t, err)
 	assert.Len(t, valRes.Diagnostics, 1)
 
-	_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties, &proto.GetResultReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
+	_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.GetResultReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
 	assert.NoError(t, err)
-	_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties, &proto.StopReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
+	_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.StopReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
 	assert.NoError(t, err)
-	_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ImportReq{CommonInstanceReq: commonReq, ImportID: "imp-1"})
+	_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.ImportReq{CommonInstanceReq: commonReq, ImportID: "imp-1"})
 	assert.NoError(t, err)
-	_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties, &proto.RefreshReq{CommonInstanceReq: commonReq, State: map[string]any{"id": 1}})
+	_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.RefreshReq{CommonInstanceReq: commonReq, State: map[string]any{"id": 1}})
 	assert.NoError(t, err)
-	_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ReadDataReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
+	_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
 	assert.NoError(t, err)
-	_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ListReq{CommonInstanceReq: commonReq, Limit: 10})
+	_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.ListReq{CommonInstanceReq: commonReq, Limit: 10})
 	assert.NoError(t, err)
 	assert.Equal(t, "tok_abc", decryptLaunchConfig(t, priv, sb.lastLaunch)["token"])
 }
@@ -855,19 +936,26 @@ func TestExecutor_NilSouthboundResponseReturnsAborted(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
 
-	_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties, &proto.GetResultReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
+	_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.GetResultReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties, &proto.StopReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
+	_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.StopReq{CommonInstanceReq: commonReq, ApplyID: "ap-1"})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.Validate(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ValidateReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
+	_, err = exec.Validate(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.ValidateReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ImportReq{CommonInstanceReq: commonReq, ImportID: "imp-1"})
+	_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.ImportReq{CommonInstanceReq: commonReq, ImportID: "imp-1"})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties, &proto.RefreshReq{CommonInstanceReq: commonReq, State: map[string]any{"id": 1}})
+	_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.RefreshReq{CommonInstanceReq: commonReq, State: map[string]any{"id": 1}})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ReadDataReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
+	_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonReq, Config: map[string]any{}})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
-	_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ListReq{CommonInstanceReq: commonReq, Limit: 10})
+	_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties,
+		&proto.ListReq{CommonInstanceReq: commonReq, Limit: 10})
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
 }
 
@@ -887,8 +975,9 @@ func TestZeroSecretLeakAnd50GoroutineConcurrency(t *testing.T) {
 	_, pubPEM := generateTestRSAKeyPair(t)
 	sb := &mockSouthbound{
 		refreshState: map[string]any{"bk_biz_id": 213, "bk_host_id": 10086},
-		applyData:    &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded, State: map[string]any{"bk_host_id": 10086}},
-		planData:     &plugin.PlanData{State: map[string]any{"bk_host_id": 10086}, ReplacePaths: []string{}},
+		applyData: &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded,
+			State: map[string]any{"bk_host_id": 10086}},
+		planData: &plugin.PlanData{State: map[string]any{"bk_host_id": 10086}, ReplacePaths: []string{}},
 	}
 	exec := newTestExecutor(sb)
 	routeCtx := buildTestRouteContext(pubPEM, map[string]any{
@@ -905,8 +994,9 @@ func TestZeroSecretLeakAnd50GoroutineConcurrency(t *testing.T) {
 	sb.applyErr = errors.New("gateway down")
 	sb.mu.Unlock()
 	_, failErr := exec.Execute(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties, &proto.ExecuteReq{
-		CommonInstanceReq: proto.CommonInstanceReq{Plugin: "bkcmdb", PluginInstanceID: "inst-1", TypeName: "bkcmdb_host"},
-		Config:            map[string]any{"bk_biz_id": 213},
+		CommonInstanceReq: proto.CommonInstanceReq{Plugin: "bkcmdb", PluginInstanceID: "inst-1",
+			TypeName: "bkcmdb_host"},
+		Config: map[string]any{"bk_biz_id": 213},
 	})
 	assert.Error(t, failErr)
 	assert.NotContains(t, failErr.Error(), secretMarker)
@@ -938,13 +1028,17 @@ func run50GoroutinesAllEndpoints(t *testing.T, exec *Service, routeCtx *testPlug
 			kt := kit.New()
 			_, err := exec.Health(kt, routeCtx.Plugin)
 			assert.NoError(t, err)
-			_, err = exec.Execute(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties, &proto.ExecuteReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 213}})
+			_, err = exec.Execute(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties,
+				&proto.ExecuteReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 213}})
 			assert.NoError(t, err)
-			_, err = exec.Plan(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties, &proto.PlanReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 213}})
+			_, err = exec.Plan(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties,
+				&proto.PlanReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 213}})
 			assert.NoError(t, err)
-			_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties, &proto.GetResultReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
+			_, err = exec.GetResult(kt, routeCtx.Plugin, routeCtx.Properties,
+				&proto.GetResultReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
 			assert.NoError(t, err)
-			_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties, &proto.StopReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
+			_, err = exec.Stop(kt, routeCtx.Plugin, routeCtx.Properties,
+				&proto.StopReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
 			assert.NoError(t, err)
 			_, err = exec.Validate(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ValidateReq{
 				CommonInstanceReq: commonRes,
@@ -952,15 +1046,249 @@ func run50GoroutinesAllEndpoints(t *testing.T, exec *Service, routeCtx *testPlug
 				Config:            map[string]any{"bk_biz_id": 213},
 			})
 			assert.NoError(t, err)
-			_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "imp-1"})
+			_, err = exec.Import(kt, routeCtx.Plugin, routeCtx.Properties,
+				&proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "imp-1"})
 			assert.NoError(t, err)
-			_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties, &proto.RefreshReq{CommonInstanceReq: commonRes, State: map[string]any{"bk_host_id": 1}})
+			_, err = exec.Refresh(kt, routeCtx.Plugin, routeCtx.Properties,
+				&proto.RefreshReq{CommonInstanceReq: commonRes, State: map[string]any{"bk_host_id": 1}})
 			assert.NoError(t, err)
-			_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ReadDataReq{CommonInstanceReq: commonDS, Config: map[string]any{}})
+			_, err = exec.ReadData(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties,
+				&proto.ReadDataReq{CommonInstanceReq: commonDS, Config: map[string]any{}})
 			assert.NoError(t, err)
-			_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties, &proto.ListReq{CommonInstanceReq: commonRes, Limit: 10})
+			_, err = exec.List(kt, routeCtx.Plugin, routeCtx.Properties,
+				&proto.ListReq{CommonInstanceReq: commonRes, Limit: 10})
 			assert.NoError(t, err)
 		}()
 	}
 	wg.Wait()
+}
+
+func TestComposeProposedState_UnknownNestedBlocksAndPureComputedReject(t *testing.T) {
+	block := buildNestedResourceBlock()
+
+	// Whole nested block & nested attribute as unknown, plus element-level unknown in list/map
+	cfg := map[string]any{
+		"instance_name": "vm-1",
+		"network":       specialvalue.NewUnknown(),
+		"system_disk":   specialvalue.NewUnknown(),
+		"forward_balancer_ids": []any{
+			map[string]any{"load_balancer_id": "lb-1"},
+			specialvalue.NewUnknown(),
+		},
+		"labels_map": map[string]any{
+			"env": specialvalue.NewUnknown(),
+		},
+	}
+	proposed, err := iacplugin.ComposeProposedState(block, nil, cfg, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, specialvalue.NewUnknown(), proposed["id"])
+	assert.Equal(t, specialvalue.NewUnknown(), proposed["network"])
+	assert.Equal(t, specialvalue.NewUnknown(), proposed["system_disk"])
+	balancers := proposed["forward_balancer_ids"].([]any)
+	assert.Equal(t, specialvalue.NewUnknown(), balancers[1])
+	labels := proposed["labels_map"].(map[string]any)
+	assert.Equal(t, specialvalue.NewUnknown(), labels["env"])
+
+	// Pure computed attribute set to unknown must still be rejected
+	_, err = iacplugin.ComposeProposedState(block, nil, map[string]any{
+		"instance_name": "vm-1",
+		"id":            specialvalue.NewUnknown(),
+	}, nil)
+	assert.Error(t, err)
+	assert.Equal(t, errf.InvalidParameter, errf.Error(err).Code)
+}
+
+func TestComposeProposedState_ScalarAndCollectionUnknownCtyValidation(t *testing.T) {
+	block := &tfjson.SchemaBlock{
+		Attributes: map[string]*tfjson.SchemaAttribute{
+			"id":    {AttributeType: cty.String, Computed: true},
+			"name":  {AttributeType: cty.String, Required: true},
+			"count": {AttributeType: cty.Number, Optional: true},
+			"sg_ids": {
+				AttributeType: cty.List(cty.String),
+				Optional:      true,
+			},
+			"tags": {
+				AttributeType: cty.Map(cty.String),
+				Optional:      true,
+			},
+			"meta": {
+				AttributeType: cty.Object(map[string]cty.Type{"env": cty.String, "port": cty.Number}),
+				Optional:      true,
+			},
+			"pair": {
+				AttributeType: cty.Tuple([]cty.Type{cty.String, cty.Number}),
+				Optional:      true,
+			},
+		},
+	}
+
+	cfg := map[string]any{
+		"name":   specialvalue.NewUnknown(),
+		"count":  specialvalue.NewUnknown(),
+		"sg_ids": []any{"sg-1", specialvalue.NewUnknown()},
+		"tags":   map[string]any{"env": "prod", "sg": specialvalue.NewUnknown()},
+		"meta":   map[string]any{"env": specialvalue.NewUnknown(), "port": 80},
+		"pair":   []any{specialvalue.NewUnknown(), 443},
+	}
+	proposed, err := iacplugin.ComposeProposedState(block, nil, cfg, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, specialvalue.NewUnknown(), proposed["id"])
+	assert.Equal(t, specialvalue.NewUnknown(), proposed["name"])
+	assert.Equal(t, []any{"sg-1", specialvalue.NewUnknown()}, proposed["sg_ids"])
+
+	// Whole object/list/map unknown also passes cty validation
+	wholeUnk := map[string]any{
+		"name":   "vm-1",
+		"sg_ids": specialvalue.NewUnknown(),
+		"tags":   specialvalue.NewUnknown(),
+		"meta":   specialvalue.NewUnknown(),
+		"pair":   specialvalue.NewUnknown(),
+	}
+	_, err = iacplugin.ComposeProposedState(block, nil, wholeUnk, nil)
+	assert.NoError(t, err)
+
+	// Malformed special value or wrong concrete type must still be rejected
+	_, err = iacplugin.ComposeProposedState(block, nil, map[string]any{
+		"name": map[string]any{constant.IaCSpecialValueKey: "bad"},
+	}, nil)
+	assert.Error(t, err)
+	assert.Equal(t, errf.InvalidParameter, errf.Error(err).Code)
+}
+
+func TestComposeProposedState_MapAndDynamicSpecialValueValidation(t *testing.T) {
+	block := &tfjson.SchemaBlock{
+		Attributes: map[string]*tfjson.SchemaAttribute{
+			"tags":     {AttributeType: cty.Map(cty.String), Optional: true},
+			"dyn":      {AttributeType: cty.DynamicPseudoType, Optional: true},
+			"dyn_list": {AttributeType: cty.List(cty.DynamicPseudoType), Optional: true},
+			"dyn_map":  {AttributeType: cty.Map(cty.DynamicPseudoType), Optional: true},
+		},
+	}
+	unk := specialvalue.NewUnknown()
+	bad := map[string]any{constant.IaCSpecialValueKey: "bad"}
+	extra := map[string]any{constant.IaCSpecialValueKey: constant.IaCSpecialValueUnknown, "env": "prod"}
+
+	validCfg := map[string]any{
+		"tags":     map[string]any{"env": "prod", "k": unk},
+		"dyn":      unk,
+		"dyn_list": []any{"ok", unk},
+		"dyn_map":  map[string]any{"k": unk},
+	}
+	_, err := iacplugin.ComposeProposedState(block, nil, validCfg, nil)
+	assert.NoError(t, err)
+
+	invalidCfgs := []map[string]any{
+		{"tags": bad},
+		{"tags": extra},
+		{"dyn": bad},
+		{"dyn": extra},
+		{"dyn_list": []any{bad}},
+		{"dyn_list": []any{extra}},
+		{"dyn_map": bad},
+		{"dyn_map": extra},
+		{"dyn_map": map[string]any{"k": bad}},
+	}
+	for _, cfg := range invalidCfgs {
+		_, err := iacplugin.ComposeProposedState(block, nil, cfg, nil)
+		assert.Error(t, err)
+		assert.Equal(t, errf.InvalidParameter, errf.Error(err).Code)
+	}
+}
+
+func TestExecutor_ReadDataDeferredAndValidation(t *testing.T) {
+	_, pubPEM := generateTestRSAKeyPair(t)
+	kt := kit.New()
+	commonDS := proto.CommonInstanceReq{Plugin: "bkcmdb", PluginInstanceID: "i1", TypeName: "bkcmdb_biz"}
+	unkCfg := map[string]any{"name": "web-sg", "security_group_id": specialvalue.NewUnknown()}
+
+	// 1. Capabilities.Validate == true and /validate passes -> 1 validate, 0 read_data, composed deferred state
+	sbPass := &mockSouthbound{validateData: &plugin.ValidateData{Diagnostics: []plugin.Diagnostic{}}}
+	ctxPass := buildTestRouteContext(pubPEM, map[string]any{"endpoint": "https://cmdb.example.com"})
+	resPass, err := newTestExecutor(sbPass).ReadData(kt, ctxPass.Plugin, ctxPass.Schema, ctxPass.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonDS, Config: unkCfg})
+	assert.NoError(t, err)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&sbPass.validateCalls))
+	assert.Equal(t, int32(0), atomic.LoadInt32(&sbPass.readDataCalls))
+	assert.Equal(t, "web-sg", resPass.State["name"])
+	assert.Equal(t, specialvalue.NewUnknown(), resPass.State["bk_biz_id"])
+	assert.Equal(t, specialvalue.NewUnknown(), resPass.State["vpc_id"])
+
+	// 2. Capabilities.Validate == true and /validate returns Error diagnostic -> State nil, 0 read_data
+	sbFail := &mockSouthbound{validateData: &plugin.ValidateData{
+		Diagnostics: []plugin.Diagnostic{{Message: "invalid name"}},
+	}}
+	resFail, err := newTestExecutor(sbFail).ReadData(kt, ctxPass.Plugin, ctxPass.Schema, ctxPass.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonDS, Config: unkCfg})
+	assert.NoError(t, err)
+	assert.Nil(t, resFail.State)
+	assert.Len(t, resFail.Diagnostics, 1)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&sbFail.readDataCalls))
+
+	// 3. Capabilities.Validate == false -> 0 validate, 0 read_data, direct deferred state
+	sbNoVal := &mockSouthbound{}
+	ctxNoVal := buildTestRouteContext(pubPEM, map[string]any{"endpoint": "https://cmdb.example.com"})
+	ctxNoVal.Schema.Capabilities.Validate = false
+	resNoVal, err := newTestExecutor(sbNoVal).ReadData(kt, ctxNoVal.Plugin, ctxNoVal.Schema, ctxNoVal.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonDS, Config: unkCfg})
+	assert.NoError(t, err)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&sbNoVal.validateCalls))
+	assert.Equal(t, int32(0), atomic.LoadInt32(&sbNoVal.readDataCalls))
+	assert.Equal(t, specialvalue.NewUnknown(), resNoVal.State["bk_biz_id"])
+}
+
+func TestExecutor_ResponseBoundaryValidationAndRedaction(t *testing.T) {
+	const maskedVal = "MASKED_SENSITIVE_MARKER_9981"
+	_, pubPEM := generateTestRSAKeyPair(t)
+	kt := kit.New()
+	ctx := buildTestRouteContext(pubPEM, map[string]any{"masked_cred": maskedVal})
+	commonRes := proto.CommonInstanceReq{Plugin: "bkcmdb", PluginInstanceID: "i1", TypeName: "bkcmdb_host"}
+	commonDS := proto.CommonInstanceReq{Plugin: "bkcmdb", PluginInstanceID: "i1", TypeName: "bkcmdb_biz"}
+	unkState := map[string]any{"bk_host_id": specialvalue.NewUnknown()}
+	badState := map[string]any{"bk_host_id": map[string]any{constant.IaCSpecialValueKey: "bad"}}
+
+	sb := &mockSouthbound{
+		planData:       &plugin.PlanData{State: badState},
+		applyData:      &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded, State: unkState},
+		getResultData:  &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusSucceeded, State: unkState},
+		stopData:       &plugin.ApplyData{Status: enumor.IaCPluginTaskStatusFailed, State: unkState},
+		importData:     &plugin.StateData{State: unkState},
+		refreshState:   unkState,
+		readDataResult: &plugin.StateData{State: unkState},
+		listData:       &plugin.ListData{Items: []plugin.ListItem{{ImportID: "1", State: unkState}}},
+	}
+	exec := newTestExecutor(sb)
+
+	errs := []error{}
+	_, err := exec.Plan(kt, ctx.Plugin, ctx.Schema, ctx.Properties,
+		&proto.PlanReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 1}})
+	errs = append(errs, err)
+	_, err = exec.Execute(kt, ctx.Plugin, ctx.Schema, ctx.Properties,
+		&proto.ExecuteReq{CommonInstanceReq: commonRes, Config: map[string]any{"bk_biz_id": 1}})
+	errs = append(errs, err)
+	_, err = exec.Execute(kt, ctx.Plugin, ctx.Schema, ctx.Properties,
+		&proto.ExecuteReq{CommonInstanceReq: commonRes, PriorState: map[string]any{"bk_biz_id": 1},
+			Config: map[string]any{"bk_biz_id": 1}})
+	errs = append(errs, err)
+	_, err = exec.GetResult(kt, ctx.Plugin, ctx.Properties,
+		&proto.GetResultReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
+	errs = append(errs, err)
+	_, err = exec.Stop(kt, ctx.Plugin, ctx.Properties, &proto.StopReq{CommonInstanceReq: commonRes, ApplyID: "ap-1"})
+	errs = append(errs, err)
+	_, err = exec.Import(kt, ctx.Plugin, ctx.Properties, &proto.ImportReq{CommonInstanceReq: commonRes, ImportID: "1"})
+	errs = append(errs, err)
+	_, err = exec.Refresh(kt, ctx.Plugin, ctx.Properties,
+		&proto.RefreshReq{CommonInstanceReq: commonRes, State: map[string]any{"bk_host_id": 1}})
+	errs = append(errs, err)
+	_, err = exec.ReadData(kt, ctx.Plugin, ctx.Schema, ctx.Properties,
+		&proto.ReadDataReq{CommonInstanceReq: commonDS, Config: map[string]any{"name": "sg"}})
+	errs = append(errs, err)
+	_, err = exec.List(kt, ctx.Plugin, ctx.Properties, &proto.ListReq{CommonInstanceReq: commonRes, Limit: 10})
+	errs = append(errs, err)
+
+	for _, e := range errs {
+		assert.Error(t, e)
+		assert.Equal(t, errf.Aborted, errf.Error(e).Code)
+		assert.NotContains(t, e.Error(), maskedVal)
+	}
 }

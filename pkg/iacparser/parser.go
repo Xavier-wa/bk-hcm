@@ -27,6 +27,7 @@ package iacparser
 import (
 	"sort"
 
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/tools/maps"
 )
 
@@ -34,8 +35,8 @@ import (
 type Parser interface {
 	// Parse 阶段一：把多模块 .tf 文件和外部输入变量解析成按依赖排好序的节点列表。
 	Parse(req *ParseReq) (*ParseResult, error)
-	// EvalBlock 阶段二：结合上游节点的运行结果，计算当前节点的 PendingExprs 并填回 Config 副本。
-	EvalBlock(req *EvalReq) (map[string]any, error)
+	// EvalBlock 阶段二：结合上游节点的运行结果，计算当前节点的 PendingExprs 并填回 Config 副本，返回配置与 unknown 叶子路径。
+	EvalBlock(req *EvalReq) (*EvalResult, error)
 }
 
 // parserImpl 是 Parser 的无状态实现，可并发安全调用。
@@ -78,13 +79,25 @@ func (p *parserImpl) Parse(req *ParseReq) (*ParseResult, error) {
 //	  DependencyStates: {"module.network.tencentcloud_subnet.app": {"id": "subnet-abc"}}
 //	输出：
 //	  {"instance_name": "web-0", "subnet_id": "subnet-abc", "tags": [{"key": "subnet", "value": "SUBNET-ABC"}]}
-func (p *parserImpl) EvalBlock(req *EvalReq) (map[string]any, error) {
+func (p *parserImpl) EvalBlock(req *EvalReq) (*EvalResult, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
+	if err := specialvalue.ValidateSpecialValue("config", req.Config, true); err != nil {
+		return nil, err
+	}
+	for blockID, state := range req.DependencyStates {
+		if err := specialvalue.ValidateSpecialValue(blockID, state, true); err != nil {
+			return nil, err
+		}
+	}
+
 	configCopy := deepCopyMap(req.Config)
 	if len(req.PendingExprs) == 0 {
-		return configCopy, nil
+		return &EvalResult{
+			Config:       configCopy,
+			UnknownPaths: specialvalue.CollectUnknownPaths(configCopy),
+		}, nil
 	}
 
 	evalCtx, err := buildDepStateEvalContext(req.DependencyStates)
@@ -105,5 +118,8 @@ func (p *parserImpl) EvalBlock(req *EvalReq) (map[string]any, error) {
 			return nil, err
 		}
 	}
-	return configCopy, nil
+	return &EvalResult{
+		Config:       configCopy,
+		UnknownPaths: specialvalue.CollectUnknownPaths(configCopy),
+	}, nil
 }

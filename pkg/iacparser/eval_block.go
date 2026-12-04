@@ -93,8 +93,8 @@ func buildDepStateEvalContext(depStates map[string]map[string]any) (*hcl.EvalCon
 		if err != nil || len(parsed.AttrSegments) != 0 {
 			return nil, fmt.Errorf("invalid block_id %q in dependency_states", blockID)
 		}
-		// 2. 把该节点的运行结果 state map（如 {"id": "subnet-0"}）转成 HCL 认识的 cty.Value
-		stateCty, err := goToCty(depStates[blockID])
+		// 2. 把该节点的运行结果 state map（如 {"id": "subnet-0"} 或含合法 unknown）转成 HCL 认识的 cty.Value
+		stateCty, err := goToCty(depStates[blockID], true)
 		if err != nil {
 			return nil, fmt.Errorf("convert state for %q: %w", blockID, err)
 		}
@@ -178,7 +178,7 @@ func evalPendingExpr(fieldPath string, exprStr string, evalCtx *hcl.EvalContext)
 	if evalDiags.HasErrors() {
 		return nil, fmt.Errorf("evaluate pending expression %q (%s): %s", fieldPath, exprStr, evalDiags.Error())
 	}
-	return ctyToGo(ctyVal)
+	return ctyToGo(ctyVal, true)
 }
 
 // validatePendingExprAST 在求值待决表达式前检查语法树：

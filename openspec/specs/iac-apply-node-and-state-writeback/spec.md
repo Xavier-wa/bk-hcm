@@ -2,7 +2,6 @@
 
 ## Purpose
 定义 `task-server` 中 `ActionIaCApplyNode`（`iac_apply_node`）的同步执行与状态写回规范，涵盖无参构造集成 `pkg/iac/iacstate.StateManager`、放弃 `ShareData` 的一次性全量严格 `EvalBlock` 求值、`(op, kind)` 北向分发、写库失败阻断下游以及带 `deposed` 销毁槽位保护的部分落地状态挽回。
-
 ## Requirements
 ### Requirement: ActionIaCApplyNode Construction and pkg/iac/iacstate StateManager Integration
 `ActionIaCApplyNode`（`action_name = "iac_apply_node"`）SHALL 直接集成已合入的 `pkg/iac/iacstate.StateManager` 持久化状态引擎，不再自建内存假状态管理器：
@@ -16,14 +15,16 @@
 - **THEN** 构造期内部基于 `actcli.GetDataService()` 创建并复用 `*iacstate.StateManager`（初始化异常即 `panic` 暴露配置错误），运行时直接调用该实例操作 `iac_state`
 
 ### Requirement: Apply Cross-Node Strict Evaluation without ShareData
-`ActionIaCApplyNode` SHALL 放弃 `ShareData`（全程 `ShareData` 读写调用次数为 `0`），通过 `stateMgr.GetDependencyStates` 读取上游真实状态并执行一次性全量严格求值：
-- 当 `len(param.Block.PendingExprs) == 0` 时，`evalApplyConfig` MUST 直接返回 `param.Block.Config`，不触发 `stateMgr.GetDependencyStates` 读操作；
-- 当 `len(param.Block.PendingExprs) > 0` 时，`evalApplyConfig` MUST 调用 `a.stateMgr.GetDependencyStates(kt, param.RepositoryID, param.Block.DependsOn)` 拉取上游已生效的 `current.state`（行缺失或仅剩 `deposed` 且 `current == nil` 时直接返回错误，严禁误取 `deposed` 旧对象），再将完整 `PendingExprs` 一次性传入 `iacparser.NewParser().EvalBlock` 严格求值；
-- 依赖加载失败或任意表达式求值失败时，MUST 立即调用 `failApplyNode` 置 `task_detail = failed` 并返回空检查点 `&taskserver.ApplyTaskResult{}` 与错误，严禁发起任何北向调用。
+`ActionIaCApplyNode` SHALL 放弃 `ShareData`（全程 `ShareData` 读写调用次数为 `0`），在 `helpers.go` 的 `evalPendingExprsFromState`（由 `apply.go` 的 `executeApplyOpNode` 统一复用于 `Block.Config` 与 `Block.ProviderConfig`）中通过 `stateMgr.GetDependencyStates` 读取上游真实状态并执行一次性全量严格求值，且对任意含 `unknown` 的求值结果零延迟阻断（规则 R-006）：
+- 当 `len(config) == 0 && len(pendingExprs) == 0` 时直接返回，不触发 `stateMgr.GetDependencyStates` 读操作；
+- 当 `len(pendingExprs) == 0` 但 `len(config) > 0` 时，不触发 `stateMgr.GetDependencyStates` 读操作，仍调用 `iacparser.NewParser().EvalBlock` 防呆校验配置不含 `unknown` 或非法特殊值；
+- 当 `len(pendingExprs) > 0` 时，`evalPendingExprsFromState` MUST 调用 `a.stateMgr.GetDependencyStates(kt, param.RepositoryID, param.Block.DependsOn)` 拉取上游已生效的 `current.state`（行缺失或仅剩 `deposed` 且 `current == nil` 时直接返回错误，严禁误取 `deposed` 旧对象），再将完整 `pendingExprs` 一次性传入 `iacparser.NewParser().EvalBlock` 获取 `*iacparser.EvalResult`；
+- **Apply `UnknownPaths` 零容忍拦截**：无论当前节点类型为 `resource`、`data` 还是 `import`，也无论求值对象是 `Block.Config` 还是 `Block.ProviderConfig`，只要 `len(evalRes.UnknownPaths) > 0`，`evalPendingExprsFromState` MUST 立即返回包含 `evalRes.UnknownPaths` 列表的明确错误；
+- 依赖加载失败、任意表达式求值失败或 `len(evalRes.UnknownPaths) > 0` 时，MUST 立即调用 `failApplyNode` 置 `task_detail = failed` 并返回空检查点 `&taskserver.ApplyTaskResult{}` 与错误，严禁发起任何北向调用。
 
-#### Scenario: Evaluate Apply PendingExprs strictly from iac_state current slot
-- **WHEN** Apply 节点携带非空 `PendingExprs` 与 `DependsOn` 执行 `evalApplyConfig`
-- **THEN** 全程不读写 `ShareData`，通过 `stateMgr.GetDependencyStates(kt, param.RepositoryID, param.Block.DependsOn)` 拉取上游 `current.state` 并调用 `EvalBlock` 一次性求值；若任一上游缺失或 `current == nil`，或表达式求值失败，则立即报错失败且零北向调用
+#### Scenario: Evaluate Apply PendingExprs strictly from iac_state current slot and block any UnknownPaths (AC-017)
+- **WHEN** Apply 节点（覆盖 `resource`、`data`、`import` 及 `Block.Config`/`Block.ProviderConfig`）执行 `evalPendingExprsFromState`：① 上游 `current.state` 全已知且求值结果 `len(UnknownPaths) == 0`；② 求值结果 `len(UnknownPaths) > 0`（如返回 `["security_group_ids[1]"]` 或 `["import_id"]`）；③ 上游缺失/`current == nil` 或表达式求值失败
+- **THEN** ① 全程不读写 `ShareData`，返回求值后的确定配置进入北向调用；② 与 ③ 均立即报错失败（场景 ② 错误信息指明 `UnknownPaths`）、更新 `task_detail = failed` 且北向调用次数为 `0`
 
 ### Requirement: ActionIaCApplyNode Synchronous Routing, Writeback Failure Blocking, and Partial State Salvage with Deposed Protection
 `ActionIaCApplyNode` SHALL 执行严格入参校验、按 `(op, kind)` 分发北向执行、保障写库失败阻断下游以及带 `deposed` 槽位保护的部分落地状态挽回：

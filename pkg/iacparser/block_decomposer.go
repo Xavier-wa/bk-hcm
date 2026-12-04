@@ -32,6 +32,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/convert"
 )
 
 // metaArgNames 是 resource / data 块顶层的 HCL 元参数，只用于控制实例展开、选择 provider 和声明依赖，不放进业务 Config。
@@ -178,11 +179,22 @@ func decomposeImportBlock(imp *hclsyntax.Block, ctx *moduleEvalCtx) (*Block, err
 	if err != nil {
 		return nil, fmt.Errorf("evaluate import id for %s.%s: %w", typeName, resName, err)
 	}
-	if idVal.isPending || idVal.ctyVal.Type() != cty.String {
-		return nil, fmt.Errorf("import id for %s.%s must evaluate to a static string", typeName, resName)
-	}
 	var deps []string
 	deps = append(deps, prov.providerDependencies...)
+	var config map[string]any
+	var pendingExprs map[string]string
+	if idVal.isPending {
+		config = map[string]any{}
+		pendingExprs = map[string]string{"import_id": idVal.exprStr}
+		deps = append(deps, idVal.deps...)
+	}
+	if !idVal.isPending {
+		importID, err := convertStaticImportID(idVal.ctyVal, typeName, resName)
+		if err != nil {
+			return nil, err
+		}
+		config = map[string]any{"import_id": importID}
+	}
 	if depAttr, ok := imp.Body.Attributes["depends_on"]; ok {
 		explicitDeps, err := evalExplicitDependsOn(depAttr.Expr, ctx)
 		if err != nil {
@@ -198,10 +210,28 @@ func decomposeImportBlock(imp *hclsyntax.Block, ctx *moduleEvalCtx) (*Block, err
 		PluginInstanceID:     prov.pluginInstanceID,
 		TypeName:             typeName,
 		DependsOn:            dedupAndSortStrings(deps),
-		Config:               map[string]any{"import_id": idVal.ctyVal.AsString()},
+		Config:               config,
+		PendingExprs:         pendingExprs,
 		ProviderConfig:       cloneProviderConfig(prov.providerConfig),
 		ProviderPendingExprs: maps.Clone(prov.providerPendingExprs),
 	}, nil
+}
+
+// convertStaticImportID 将静态 import.id 按 Terraform 规则转为非空字符串（支持 string、number、bool 隐式转串）；
+// 遇到 null、空串或列表/对象等无法转串的类型时返回错误。
+func convertStaticImportID(val cty.Value, typeName, resName string) (string, error) {
+	if val.IsNull() {
+		return "", fmt.Errorf("import id for %s.%s cannot be null", typeName, resName)
+	}
+	strVal, err := convert.Convert(val, cty.String)
+	if err != nil {
+		return "", fmt.Errorf("import id for %s.%s must be convertible to string: %w", typeName, resName, err)
+	}
+	importID := strVal.AsString()
+	if strings.TrimSpace(importID) == "" {
+		return "", fmt.Errorf("import id for %s.%s cannot be empty", typeName, resName)
+	}
+	return importID, nil
 }
 
 // decomposeNodeBlockInstance 把单个 resource / data 块解析成最终的 Block 结构。
@@ -303,6 +333,9 @@ func decomposeBodyAttributes(body *hclsyntax.Body, dotPrefix string, targetMap m
 		if dotPrefix == "" && skipTopAttrs[name] {
 			continue
 		}
+		if name == constant.IaCSpecialValueKey {
+			return nil, nil, nil, fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+		}
 		attr := body.Attributes[name]
 		path := joinDotPath(dotPrefix, name)
 		var subDeps []string
@@ -333,7 +366,7 @@ func decomposeBodyAttributes(body *hclsyntax.Body, dotPrefix string, targetMap m
 			deps = append(deps, ev.deps...)
 			continue
 		}
-		goVal, err := ctyToGo(ev.ctyVal)
+		goVal, err := ctyToGo(ev.ctyVal, false)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -432,7 +465,7 @@ func decomposeObjectConsSkeleton(objExpr *hclsyntax.ObjectConsExpr, prefix strin
 			deps = append(deps, ev.deps...)
 			continue
 		}
-		gv, err := ctyToGo(ev.ctyVal)
+		gv, err := ctyToGo(ev.ctyVal, false)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -477,6 +510,9 @@ func decomposeNestedBlocks(body *hclsyntax.Body, dotPrefix string, targetMap map
 			continue
 		}
 		if _, exists := grouped[blk.Type]; !exists {
+			if blk.Type == constant.IaCSpecialValueKey {
+				return nil, nil, nil, nil, fmt.Errorf("reserved key %q is not allowed", constant.IaCSpecialValueKey)
+			}
 			blockOrder = append(blockOrder, blk.Type)
 		}
 		grouped[blk.Type] = append(grouped[blk.Type], blk)

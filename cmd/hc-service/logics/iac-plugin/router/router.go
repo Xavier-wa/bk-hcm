@@ -517,7 +517,7 @@ func (s *Service) ReadData(kt *kit.Kit, req *proto.ReadDataReq) (*proto.ReadData
 
 	switch routeCtx.Plugin.Protocol {
 	case enumor.IaCPluginProtocolHTTP:
-		return s.httpPlugin.ReadData(kt, routeCtx.Plugin, routeCtx.Properties, req)
+		return s.httpPlugin.ReadData(kt, routeCtx.Plugin, routeCtx.Schema, routeCtx.Properties, req)
 	case enumor.IaCPluginProtocolTFProvider:
 		tfAdaptor, err := s.acquireTFAdaptor(kt, routeCtx, req.PluginInstanceID)
 		if err != nil {

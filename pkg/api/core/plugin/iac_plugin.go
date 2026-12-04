@@ -21,9 +21,12 @@
 package plugin
 
 import (
+	"fmt"
+
 	"hcm/pkg/api/core"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/dal/table/types"
+	"hcm/pkg/iac/specialvalue"
 	cvt "hcm/pkg/tools/converter"
 
 	tfjson "github.com/hashicorp/terraform-json"
@@ -127,4 +130,17 @@ type ListData struct {
 	Items []ListItem `json:"items"`
 	// NextPageToken is the cursor for the next page; empty string indicates the last page.
 	NextPageToken string `json:"next_page_token"`
+}
+
+// ValidateResponse 校验 ListData 中每个列表项的 State 不含任何 unknown 或非法特殊值形态。
+func (d *ListData) ValidateResponse() error {
+	if d == nil {
+		return nil
+	}
+	for i, item := range d.Items {
+		if err := specialvalue.ValidateSpecialValue(fmt.Sprintf("items[%d].state", i), item.State, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	"hcm/pkg/criteria/constant"
+	"hcm/pkg/iac/specialvalue"
 	cvt "hcm/pkg/tools/converter"
 
 	"github.com/stretchr/testify/assert"
@@ -303,8 +305,11 @@ func TestImportRefreshAndListReqs_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "valid refresh",
-			fn:      func() error { return (&RefreshReq{CommonInstanceReq: c, State: map[string]any{"id": 1}}).Validate() },
+			name: "valid refresh",
+			fn: func() error {
+				return (&RefreshReq{CommonInstanceReq: c,
+					State: map[string]any{"id": 1}}).Validate()
+			},
 			wantErr: false,
 		},
 		{
@@ -368,6 +373,53 @@ func TestNorthboundRequestsZeroSecretFields(t *testing.T) {
 	for _, rt := range reqTypes {
 		assertNoForbiddenFields(t, rt, forbiddenJSONNames)
 	}
+}
+
+func TestNorthboundSpecialValueBoundaryMatrix(t *testing.T) {
+	c := validCommonReq()
+	unkMap := map[string]any{"sg_id": specialvalue.NewUnknown()}
+	badMap := map[string]any{"sg_id": map[string]any{constant.IaCSpecialValueKey: "bad"}}
+	extraMap := map[string]any{"sg_id": map[string]any{constant.IaCSpecialValueKey: "unknown", "env": "prod"}}
+	cleanMap := map[string]any{"id": "1"}
+
+	assert.NoError(t, (&PlanReq{CommonInstanceReq: c, Config: unkMap}).Validate())
+	assert.Error(t, (&PlanReq{CommonInstanceReq: c, Config: badMap}).Validate())
+	assert.Error(t, (&PlanReq{CommonInstanceReq: c, Config: extraMap}).Validate())
+	assert.Error(t, (&PlanReq{CommonInstanceReq: c, PriorState: unkMap, Config: cleanMap}).Validate())
+	assert.Error(t,
+		(&PlanReq{CommonInstanceReq: c, PriorState: cleanMap, PriorIdentity: unkMap, Config: cleanMap}).Validate())
+
+	assert.Error(t, (&ExecuteReq{CommonInstanceReq: c, Config: unkMap}).Validate())
+	assert.Error(t, (&ExecuteReq{CommonInstanceReq: c, PriorState: unkMap, Config: cleanMap}).Validate())
+	assert.Error(t,
+		(&ExecuteReq{CommonInstanceReq: c, PriorState: cleanMap, PriorIdentity: unkMap, Config: cleanMap}).Validate())
+
+	assert.NoError(t, (&ValidateReq{CommonInstanceReq: c, ConfigType: ConfigTypeResource, Config: unkMap}).Validate())
+	assert.Error(t, (&ValidateReq{CommonInstanceReq: c, ConfigType: ConfigTypeResource, Config: badMap}).Validate())
+
+	assert.NoError(t, (&ReadDataReq{CommonInstanceReq: c, Config: unkMap}).Validate())
+	assert.Error(t, (&ReadDataReq{CommonInstanceReq: c, Config: badMap}).Validate())
+
+	assert.Error(t, (&RefreshReq{CommonInstanceReq: c, State: unkMap}).Validate())
+	assert.Error(t, (&RefreshReq{CommonInstanceReq: c, State: cleanMap, Identity: unkMap}).Validate())
+	assert.Error(t, (&ListReq{CommonInstanceReq: c, Limit: 10, Config: unkMap}).Validate())
+
+	// ProviderConfig must never contain unknown or malformed special values in any request type
+	cUnkProv := validCommonReq()
+	cUnkProv.ProviderConfig = map[string]any{"region": specialvalue.NewUnknown()}
+	cBadProv := validCommonReq()
+	cBadProv.ProviderConfig = map[string]any{"region": map[string]any{constant.IaCSpecialValueKey: "bad"}}
+	assert.Error(t, (&PlanReq{CommonInstanceReq: cUnkProv, Config: cleanMap}).Validate())
+	assert.Error(t, (&PlanReq{CommonInstanceReq: cBadProv, Config: cleanMap}).Validate())
+	assert.Error(t, (&ExecuteReq{CommonInstanceReq: cUnkProv, Config: cleanMap}).Validate())
+	assert.Error(t,
+		(&ValidateReq{CommonInstanceReq: cUnkProv, ConfigType: ConfigTypeResource, Config: cleanMap}).Validate())
+	assert.Error(t, (&ReadDataReq{CommonInstanceReq: cUnkProv, Config: cleanMap}).Validate())
+	assert.Error(t, (&ImportReq{CommonInstanceReq: cUnkProv, ImportID: "imp-1"}).Validate())
+	assert.Error(t, (&RefreshReq{CommonInstanceReq: cUnkProv, State: cleanMap}).Validate())
+	assert.Error(t, (&ListReq{CommonInstanceReq: cUnkProv, Limit: 10}).Validate())
+	assert.Error(t, (&GetResultReq{CommonInstanceReq: cUnkProv, ApplyID: "ap-1"}).Validate())
+	assert.Error(t, (&StopReq{CommonInstanceReq: cUnkProv, ApplyID: "ap-1"}).Validate())
 }
 
 func assertNoForbiddenFields(t *testing.T, rt reflect.Type, forbidden map[string]struct{}) {

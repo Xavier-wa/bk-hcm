@@ -40,3 +40,11 @@ const (
 	// TFFileSuffix Terraform 配置文件的扩展名。
 	TFFileSuffix = ".tf"
 )
+
+// IaC 协议特殊值相关常量。
+const (
+	// IaCSpecialValueKey 是协议保留键，用于标识 IaC 协议中的特殊值对象。
+	IaCSpecialValueKey = "__hcm_special__"
+	// IaCSpecialValueUnknown 表示未知待定值（unknown）。
+	IaCSpecialValueUnknown = "unknown"
+)

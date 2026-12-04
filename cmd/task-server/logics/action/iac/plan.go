@@ -21,7 +21,6 @@ package actioniac
 
 import (
 	"errors"
-	"sort"
 	"strings"
 
 	actcli "hcm/cmd/task-server/logics/action/cli"
@@ -33,11 +32,11 @@ import (
 	"hcm/pkg/async/action/run"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacparser"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	cvt "hcm/pkg/tools/converter"
-	"hcm/pkg/tools/maps"
 )
 
 var (
@@ -100,8 +99,11 @@ func (a ActionIaCPlanNode) Run(execKit run.ExecuteKit, rawParams any) (any, erro
 		return nil, failPlanNode(kt, param, err, nil)
 	}
 	param.Block.ProviderConfig = evalProviderConfig
-	evalConfig := trialEvalPlanPendingExprs(kt, param.Block.Config, param.Block.PendingExprs, upstreamMap)
-	res, err := dispatchPlanNorthbound(kt, param, evalConfig, upstreamMap)
+	evalRes, err := evalPlanPendingExprs(param.Block.Config, param.Block.PendingExprs, upstreamMap)
+	if err != nil {
+		return nil, failPlanNode(kt, param, err, nil)
+	}
+	res, err := dispatchPlanNorthbound(kt, param, evalRes, upstreamMap)
 	if err != nil {
 		var diags []coreplugin.Diagnostic
 		if res != nil {
@@ -119,25 +121,37 @@ func (a ActionIaCPlanNode) Run(execKit run.ExecuteKit, rawParams any) (any, erro
 func loadPlanUpstreamIfNeeded(kt *kit.Kit, flowID string, param *taskserver.PlanNodeTaskParam) (
 	map[string]*UpstreamPlanInfo, error) {
 
-	if len(param.DependOn) == 0 || (len(param.Block.PendingExprs) == 0 && 
+	if len(param.DependOn) == 0 || (len(param.Block.PendingExprs) == 0 &&
 		len(param.Block.ProviderPendingExprs) == 0 && !hasPlanReplaceTriggeredBy(param)) {
 		return map[string]*UpstreamPlanInfo{}, nil
 	}
 	return loadUpstreamPlans(kt, flowID, param.DependOn)
 }
 
-// evalPlanProviderConfig 在 Plan 阶段求值动态 provider 配置；求值失败时直接阻断 Plan，不发起北向调用。
+// evalPlanProviderConfig 在 Plan 阶段求值动态 provider 配置；求值失败或存在 unknown 路径时直接阻断 Plan，不发起北向调用。
 func evalPlanProviderConfig(block *iacparser.Block, upstreamMap map[string]*UpstreamPlanInfo) (map[string]any, error) {
-	if len(block.ProviderPendingExprs) == 0 {
+	if len(block.ProviderConfig) == 0 && len(block.ProviderPendingExprs) == 0 {
 		return block.ProviderConfig, nil
 	}
-	// TODO: 待 iacparser.EvalBlock 支持识别 DependencyStates 中的 unknown 标记并返回 *EvalResult{Config, UnknownPaths} 后，
-	// 若 len(evalRes.UnknownPaths) > 0 则返回错误阻断 Plan，并提示拆分为两段任务先后执行。
-	return iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
+	var depStates map[string]map[string]any
+	if len(block.ProviderPendingExprs) > 0 {
+		depStates = buildPlanDepStates(upstreamMap)
+	}
+	evalRes, err := iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
 		Config:           block.ProviderConfig,
 		PendingExprs:     block.ProviderPendingExprs,
-		DependencyStates: buildPlanDepStates(upstreamMap),
+		DependencyStates: depStates,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if len(evalRes.UnknownPaths) > 0 {
+		return nil, errf.Newf(errf.InvalidParameter,
+			"provider_config contains unknown values at paths: %s; "+
+				"split dependent provider creation and usage into separate tasks",
+			strings.Join(evalRes.UnknownPaths, ", "))
+	}
+	return evalRes.Config, nil
 }
 
 func hasPlanReplaceTriggeredBy(param *taskserver.PlanNodeTaskParam) bool {
@@ -148,34 +162,19 @@ func hasPlanReplaceTriggeredBy(param *taskserver.PlanNodeTaskParam) bool {
 		len(param.Block.Lifecycle.ReplaceTriggeredBy) > 0
 }
 
-// trialEvalPlanPendingExprs 在 Plan 阶段逐字段试算 PendingExprs，算不出来的字段先保留原占位。
-func trialEvalPlanPendingExprs(kt *kit.Kit, config map[string]any, pendingExprs map[string]string,
-	upstreamMap map[string]*UpstreamPlanInfo) map[string]any {
+// evalPlanPendingExprs 在 Plan 阶段一次性全量求值 PendingExprs，原位保留 unknown，真实错误立即返回。
+func evalPlanPendingExprs(config map[string]any, pendingExprs map[string]string,
+	upstreamMap map[string]*UpstreamPlanInfo) (*iacparser.EvalResult, error) {
 
-	curConfig := maps.DeepCopyMap(config)
-	if len(pendingExprs) == 0 {
-		return curConfig
+	var depStates map[string]map[string]any
+	if len(pendingExprs) > 0 {
+		depStates = buildPlanDepStates(upstreamMap)
 	}
-	parser := iacparser.NewParser()
-	depStates := buildPlanDepStates(upstreamMap)
-	fieldPaths := maps.Keys(pendingExprs)
-	sort.Strings(fieldPaths)
-
-	for _, fieldPath := range fieldPaths {
-		nextConfig, err := parser.EvalBlock(&iacparser.EvalReq{
-			Config:           curConfig,
-			PendingExprs:     map[string]string{fieldPath: pendingExprs[fieldPath]},
-			DependencyStates: depStates,
-		})
-		if err != nil {
-			// TODO: 当前协议和 iacparser 尚未支持 unknown 值，上游新建资源未生成的属性在 Plan 阶段表现为 null，
-			// 会导致字符串拼接或函数调用求值报错，这里先跳过并保留原占位；待后续支持 unknown 后改为直接返回错误。
-			logs.Warnf("skip plan pending expr %q, err: %v, rid: %s", fieldPath, err, kt.Rid)
-			continue
-		}
-		curConfig = nextConfig
-	}
-	return curConfig
+	return iacparser.NewParser().EvalBlock(&iacparser.EvalReq{
+		Config:           config,
+		PendingExprs:     pendingExprs,
+		DependencyStates: depStates,
+	})
 }
 
 func buildPlanDepStates(upstreamMap map[string]*UpstreamPlanInfo) map[string]map[string]any {
@@ -190,15 +189,15 @@ func buildPlanDepStates(upstreamMap map[string]*UpstreamPlanInfo) map[string]map
 }
 
 func dispatchPlanNorthbound(kt *kit.Kit, param *taskserver.PlanNodeTaskParam,
-	evalConfig map[string]any, upstreamMap map[string]*UpstreamPlanInfo) (*taskserver.PlanTaskResult, error) {
+	evalRes *iacparser.EvalResult, upstreamMap map[string]*UpstreamPlanInfo) (*taskserver.PlanTaskResult, error) {
 
 	switch param.Kind {
 	case enumor.BlockKindData:
-		return planDataNode(kt, param, evalConfig)
+		return planDataNode(kt, param, evalRes.Config)
 	case enumor.BlockKindImport:
-		return planImportNode(kt, param, evalConfig)
+		return planImportNode(kt, param, evalRes)
 	case enumor.BlockKindResource:
-		return planResourceNode(kt, param, evalConfig, upstreamMap)
+		return planResourceNode(kt, param, evalRes.Config, upstreamMap)
 	default:
 		return nil, errf.Newf(errf.InvalidParameter, "unsupported plan block kind: %s", param.Kind)
 	}
@@ -223,14 +222,19 @@ func planDataNode(kt *kit.Kit, param *taskserver.PlanNodeTaskParam,
 		BlockID:      param.BlockID,
 		Status:       enumor.PlanTaskStatusSucceeded,
 		PlannedState: resp.State,
+		UnknownPaths: specialvalue.CollectUnknownPaths(resp.State),
 		Diagnostics:  resp.Diagnostics,
 	}, nil
 }
 
 func planImportNode(kt *kit.Kit, param *taskserver.PlanNodeTaskParam,
-	evalConfig map[string]any) (*taskserver.PlanTaskResult, error) {
+	evalRes *iacparser.EvalResult) (*taskserver.PlanTaskResult, error) {
 
-	importID, err := extractImportID(evalConfig)
+	if len(evalRes.UnknownPaths) > 0 {
+		return nil, errf.Newf(errf.InvalidParameter, "import config contains unknown values at paths: %s",
+			strings.Join(evalRes.UnknownPaths, ", "))
+	}
+	importID, err := extractImportID(evalRes.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -311,13 +315,12 @@ func buildResourcePlanReq(param *taskserver.PlanNodeTaskParam, planConfig map[st
 func buildResourcePlanTaskResult(param *taskserver.PlanNodeTaskParam, resp *proto.PlanResult,
 	triggeredBy []string) *taskserver.PlanTaskResult {
 
-	// TODO: 待 proto.PlanResult 补充 has_diff 和 unknown_paths 后，直接透传北向字段。
 	return &taskserver.PlanTaskResult{
 		BlockID:      param.BlockID,
 		Status:       enumor.PlanTaskStatusSucceeded,
 		PlannedState: resp.State,
-		// TODO 临时兜底：这里拿不到 hc-service Refresh 后的云上基线，也缺少 Schema/unknown 语义，
-		// 云上发生手工漂移或涉及无序集合/unknown 属性时可能误判，待北向返回 has_diff 后替换。
+		UnknownPaths: specialvalue.CollectUnknownPaths(resp.State),
+		// TODO 云上发生手工漂移时可能误判，待北向返回 has_diff 后替换。
 		HasDiff:      resolveResourceHasDiff(param, resp, triggeredBy),
 		ReplacePaths: resp.ReplacePaths,
 		TriggeredBy:  triggeredBy,
@@ -331,24 +334,6 @@ func resolveResourceHasDiff(param *taskserver.PlanNodeTaskParam, resp *proto.Pla
 	}
 	equal := deepEqualJSON(param.Prior.State, resp.State)
 	return cvt.ValToPtr(!equal)
-}
-
-func blockCommonInstanceReq(block *iacparser.Block) proto.CommonInstanceReq {
-	return proto.CommonInstanceReq{
-		Plugin:           block.Plugin,
-		PluginInstanceID: block.PluginInstanceID,
-		TypeName:         block.TypeName,
-		ProviderConfig:   block.ProviderConfig,
-	}
-}
-
-func extractImportID(evalConfig map[string]any) (string, error) {
-	rawID, exists := evalConfig["import_id"]
-	importID, ok := rawID.(string)
-	if !exists || !ok || strings.TrimSpace(importID) == "" {
-		return "", errf.New(errf.InvalidParameter, "block.config.import_id must be a non-empty string")
-	}
-	return importID, nil
 }
 
 func failPlanNode(kt *kit.Kit, param *taskserver.PlanNodeTaskParam, cause error,

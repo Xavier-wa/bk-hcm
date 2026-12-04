@@ -27,6 +27,7 @@ import (
 
 	coreplugin "hcm/pkg/api/core/plugin"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacplugin"
 	cvt "hcm/pkg/tools/converter"
 )
@@ -125,7 +126,7 @@ func (req *CommonInstanceReq) Validate() error {
 	if strings.TrimSpace(req.TypeName) == "" {
 		return errors.New("type_name is required")
 	}
-	return nil
+	return specialvalue.ValidateSpecialValue("provider_config", req.ProviderConfig, false)
 }
 
 // ExecuteReq is the request body of POST /iac_plugins/execute.
@@ -160,7 +161,16 @@ func (req *ExecuteReq) Validate() error {
 	if err := validateRecompute(req.Recompute); err != nil {
 		return err
 	}
-	return validateOptionalBase64("prior_private", req.PriorPrivate)
+	if err := validateOptionalBase64("prior_private", req.PriorPrivate); err != nil {
+		return err
+	}
+	if err := specialvalue.ValidateSpecialValue("prior_state", req.PriorState, false); err != nil {
+		return err
+	}
+	if err := specialvalue.ValidateSpecialValue("config", req.Config, false); err != nil {
+		return err
+	}
+	return specialvalue.ValidateSpecialValue("prior_identity", req.PriorIdentity, false)
 }
 
 // ExecuteResult is the response data of POST /iac_plugins/{execute,result,stop}.
@@ -257,7 +267,16 @@ func (req *PlanReq) Validate() error {
 	if err := validateRecompute(req.Recompute); err != nil {
 		return err
 	}
-	return validateOptionalBase64("prior_private", req.PriorPrivate)
+	if err := validateOptionalBase64("prior_private", req.PriorPrivate); err != nil {
+		return err
+	}
+	if err := specialvalue.ValidateSpecialValue("prior_state", req.PriorState, false); err != nil {
+		return err
+	}
+	if err := specialvalue.ValidateSpecialValue("config", req.Config, true); err != nil {
+		return err
+	}
+	return specialvalue.ValidateSpecialValue("prior_identity", req.PriorIdentity, false)
 }
 
 // PlanResult is the response data of POST /iac_plugins/plan.
@@ -300,7 +319,7 @@ func (req *ValidateReq) Validate() error {
 	if req.Config == nil {
 		return errors.New("config is required")
 	}
-	return nil
+	return specialvalue.ValidateSpecialValue("config", req.Config, true)
 }
 
 // ValidateResult is the response data of POST /iac_plugins/validate.
@@ -352,7 +371,13 @@ func (req *RefreshReq) Validate() error {
 	if len(req.State) == 0 {
 		return errors.New("state is required")
 	}
-	return validateOptionalBase64("private", req.Private)
+	if err := validateOptionalBase64("private", req.Private); err != nil {
+		return err
+	}
+	if err := specialvalue.ValidateSpecialValue("state", req.State, false); err != nil {
+		return err
+	}
+	return specialvalue.ValidateSpecialValue("identity", req.Identity, false)
 }
 
 // StateResult is the response data of POST /iac_plugins/{import,refresh}.
@@ -385,7 +410,7 @@ func (req *ReadDataReq) Validate() error {
 	if req.Config == nil {
 		return errors.New("config is required")
 	}
-	return nil
+	return specialvalue.ValidateSpecialValue("config", req.Config, true)
 }
 
 // ReadDataResult is the response data of POST /iac_plugins/read_data.
@@ -419,7 +444,7 @@ func (req *ListReq) Validate() error {
 		return fmt.Errorf("limit must be between %d and %d, got %d",
 			coreplugin.MinListLimit, coreplugin.MaxListLimit, req.Limit)
 	}
-	return nil
+	return specialvalue.ValidateSpecialValue("config", req.Config, false)
 }
 
 // ListResult is the response data of POST /iac_plugins/list.

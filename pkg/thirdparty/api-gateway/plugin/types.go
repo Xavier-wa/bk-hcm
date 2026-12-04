@@ -26,6 +26,7 @@ import (
 
 	coreplugin "hcm/pkg/api/core/plugin"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/iac/specialvalue"
 
 	tfjson "github.com/hashicorp/terraform-json"
 )
@@ -36,6 +37,26 @@ const (
 	// MaxListLimit is the maximum allowed limit for POST /list.
 	MaxListLimit = coreplugin.MaxListLimit
 )
+
+// NewUnknown returns a newly allocated protocol unknown marker object.
+func NewUnknown() map[string]any {
+	return specialvalue.NewUnknown()
+}
+
+// IsUnknown reports whether v is a valid protocol unknown marker object.
+func IsUnknown(v any) bool {
+	return specialvalue.IsUnknown(v)
+}
+
+// ContainsUnknown reports whether v recursively contains any valid unknown marker object.
+func ContainsUnknown(v any) bool {
+	return specialvalue.ContainsUnknown(v)
+}
+
+// ValidateSpecialValue recursively validates special value objects in v.
+func ValidateSpecialValue(fieldPath string, v any, allowUnknown bool) error {
+	return specialvalue.ValidateSpecialValue(fieldPath, v, allowUnknown)
+}
 
 // PathStep represents a single step in a Diagnostic attribute path.
 type PathStep = coreplugin.PathStep
@@ -97,7 +118,10 @@ func (r *ApplyReq) Validate() error {
 	if r.PriorState == nil && r.ProposedState == nil {
 		return errors.New("prior_state and proposed_state cannot both be nil")
 	}
-	return nil
+	if err := ValidateSpecialValue("prior_state", r.PriorState, false); err != nil {
+		return err
+	}
+	return ValidateSpecialValue("proposed_state", r.ProposedState, true)
 }
 
 // ApplyData is the response data of POST /apply, POST /result, and POST /stop.
@@ -112,6 +136,14 @@ type ApplyData struct {
 	State map[string]any `json:"state"`
 	// Progress is the optional execution progress summary.
 	Progress *Progress `json:"progress,omitempty"`
+}
+
+// ValidateResponse validates that ApplyData.State contains no unknown or invalid special value.
+func (d *ApplyData) ValidateResponse() error {
+	if d == nil {
+		return nil
+	}
+	return ValidateSpecialValue("state", d.State, false)
 }
 
 // GetResultReq is the request body of POST /result.
@@ -185,7 +217,10 @@ func (r *PlanReq) Validate() error {
 	if r.PriorState == nil && r.ProposedState == nil {
 		return errors.New("prior_state and proposed_state cannot both be nil")
 	}
-	return nil
+	if err := ValidateSpecialValue("prior_state", r.PriorState, false); err != nil {
+		return err
+	}
+	return ValidateSpecialValue("proposed_state", r.ProposedState, true)
 }
 
 // PlanData is the response data of POST /plan.
@@ -194,6 +229,14 @@ type PlanData struct {
 	State map[string]any `json:"state"`
 	// ReplacePaths lists field names that require resource replacement (delete then recreate).
 	ReplacePaths []string `json:"replace_paths"`
+}
+
+// ValidateResponse validates that PlanData.State contains only valid unknown markers or known values.
+func (d *PlanData) ValidateResponse() error {
+	if d == nil {
+		return nil
+	}
+	return ValidateSpecialValue("state", d.State, true)
 }
 
 // ValidateReq is the request body of POST /validate.
@@ -217,7 +260,7 @@ func (r *ValidateReq) Validate() error {
 	if r.Config == nil {
 		return errors.New("config is required")
 	}
-	return nil
+	return ValidateSpecialValue("config", r.Config, true)
 }
 
 // ValidateData is the response data of POST /validate.
@@ -284,7 +327,7 @@ func (r *RefreshReq) Validate() error {
 	if len(r.State) == 0 {
 		return errors.New("state is required")
 	}
-	return nil
+	return ValidateSpecialValue("state", r.State, false)
 }
 
 // ReadDataReq is the request body of POST /read_data.
@@ -308,13 +351,21 @@ func (r *ReadDataReq) Validate() error {
 	if r.Config == nil {
 		return errors.New("config is required")
 	}
-	return nil
+	return ValidateSpecialValue("config", r.Config, false)
 }
 
 // StateData is the response data of POST /import, POST /refresh, and POST /read_data.
 type StateData struct {
 	// State is the complete resource or data source state; nil when the refreshed object no longer exists.
 	State map[string]any `json:"state"`
+}
+
+// ValidateResponse validates that StateData.State contains no unknown or invalid special value.
+func (d *StateData) ValidateResponse() error {
+	if d == nil {
+		return nil
+	}
+	return ValidateSpecialValue("state", d.State, false)
 }
 
 // ListReq is the request body of POST /list.
@@ -342,7 +393,7 @@ func (r *ListReq) Validate() error {
 	if r.Limit < MinListLimit || r.Limit > MaxListLimit {
 		return fmt.Errorf("limit must be between %d and %d, got %d", MinListLimit, MaxListLimit, r.Limit)
 	}
-	return nil
+	return ValidateSpecialValue("config", r.Config, false)
 }
 
 // ListItem represents a single resource item returned by POST /list.
@@ -350,3 +401,8 @@ type ListItem = coreplugin.ListItem
 
 // ListData is the response data of POST /list.
 type ListData = coreplugin.ListData
+
+// ValidateListResponse validates that all items in ListData contain no unknown or invalid special value.
+func ValidateListResponse(data *ListData) error {
+	return data.ValidateResponse()
+}

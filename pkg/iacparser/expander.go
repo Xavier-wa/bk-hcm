@@ -160,9 +160,12 @@ func newExpander(modules map[string]map[string][]byte) *expander {
 
 // expandRoot 把外部传入的根模块变量转成 cty.Value，然后从根模块 "." 开始递归展开整个模块树。
 func (e *expander) expandRoot(rootVars map[string]any) ([]*Block, error) {
+	if err := checkNoReservedKey("vars", rootVars); err != nil {
+		return nil, err
+	}
 	inVars := make(map[string]*evalValue, len(rootVars))
 	for k, v := range rootVars {
-		cv, err := goToCty(v)
+		cv, err := goToCty(v, false)
 		if err != nil {
 			return nil, fmt.Errorf("invalid root variable %q: %w", k, err)
 		}

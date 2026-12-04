@@ -162,25 +162,40 @@ func registerTerraformExtFunctions(funcs map[string]function.Function) map[strin
 	return funcs
 }
 
-// makeLengthFunc 实现 Terraform 的 length(value) 函数，同时支持求字符串长度和集合元素个数。
-// 比如 length("hello") 返回 5，length(["a", "b"]) 返回 2。
+// makeLengthFunc 实现 Terraform 的 length(value) 函数，同时支持求字符串长度、集合元素个数与未知值传播。
 func makeLengthFunc() function.Function {
 	return function.New(&function.Spec{
-		Params: []function.Parameter{{Name: "value", Type: cty.DynamicPseudoType}},
+		Params: []function.Parameter{{Name: "value", Type: cty.DynamicPseudoType, AllowUnknown: true}},
 		Type:   function.StaticReturnType(cty.Number),
 		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
-			if args[0].Type() == cty.String {
+			val := args[0]
+			if !val.IsKnown() {
+				return cty.UnknownVal(cty.Number), nil
+			}
+			ty := val.Type()
+			if ty == cty.String {
 				return stdlib.StrlenFunc.Call(args)
+			}
+			if ty.IsSetType() && !val.IsWhollyKnown() {
+				return cty.UnknownVal(cty.Number), nil
+			}
+			if ty.IsTupleType() || ty.IsListType() || ty.IsMapType() || ty.IsObjectType() || ty.IsSetType() {
+				if !val.Length().IsKnown() {
+					return cty.UnknownVal(cty.Number), nil
+				}
+				return cty.NumberIntVal(int64(val.LengthInt())), nil
 			}
 			return stdlib.LengthFunc.Call(args)
 		},
 	})
 }
 
-// makeTryFunc 实现 try(expressions...) 函数，返回第一个求值成功的参数。
+// makeTryFunc 实现 try(expressions...) 函数，返回第一个求值成功的参数并正确传播未知值。
 func makeTryFunc() function.Function {
 	return function.New(&function.Spec{
-		VarParam: &function.Parameter{Name: "expressions", Type: cty.DynamicPseudoType, AllowNull: true},
+		VarParam: &function.Parameter{
+			Name: "expressions", Type: cty.DynamicPseudoType, AllowNull: true, AllowUnknown: true,
+		},
 		Type: func(args []cty.Value) (cty.Type, error) {
 			if len(args) == 0 {
 				return cty.NilType, fmt.Errorf("try requires at least one argument")
@@ -193,27 +208,36 @@ func makeTryFunc() function.Function {
 	})
 }
 
-// makeCanFunc 实现 can(expression) 函数，判断参数表达式能否正常求值。
+// makeCanFunc 实现 can(expression) 函数，判断参数表达式能否正常求值，遇未知参数返回未知布尔。
 func makeCanFunc() function.Function {
 	return function.New(&function.Spec{
-		Params: []function.Parameter{{Name: "expression", Type: cty.DynamicPseudoType, AllowNull: true}},
-		Type:   function.StaticReturnType(cty.Bool),
+		Params: []function.Parameter{{
+			Name: "expression", Type: cty.DynamicPseudoType, AllowNull: true, AllowUnknown: true,
+		}},
+		Type: function.StaticReturnType(cty.Bool),
 		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
-			return cty.BoolVal(args[0].IsKnown()), nil
+			if !args[0].IsKnown() {
+				return cty.UnknownVal(cty.Bool), nil
+			}
+			return cty.True, nil
 		},
 	})
 }
 
-// makeIndexFunc 实现 index(list, value) 函数，返回元素在列表里第一次出现的下标，比如 index(["gz", "sh"], "sh") 返回 1。
+// makeIndexFunc 实现 index(list, value) 函数，返回首个匹配元素的下标；
+// 遇未知列表或未知比较结果时直接返回未知数字，全部比较已知且未命中时报错。
 func makeIndexFunc() function.Function {
 	return function.New(&function.Spec{
 		Params: []function.Parameter{
-			{Name: "list", Type: cty.DynamicPseudoType},
-			{Name: "value", Type: cty.DynamicPseudoType},
+			{Name: "list", Type: cty.DynamicPseudoType, AllowUnknown: true},
+			{Name: "value", Type: cty.DynamicPseudoType, AllowUnknown: true},
 		},
 		Type: function.StaticReturnType(cty.Number),
 		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
 			listVal, target := args[0], args[1]
+			if !listVal.IsKnown() {
+				return cty.UnknownVal(cty.Number), nil
+			}
 			if !listVal.Type().IsTupleType() && !listVal.Type().IsListType() {
 				return cty.NilVal, fmt.Errorf("index requires a list or tuple")
 			}
@@ -222,7 +246,10 @@ func makeIndexFunc() function.Function {
 			for it.Next() {
 				_, elem := it.Element()
 				eq := elem.Equals(target)
-				if eq.IsKnown() && eq.True() {
+				if !eq.IsKnown() {
+					return cty.UnknownVal(cty.Number), nil
+				}
+				if eq.True() {
 					return cty.NumberIntVal(idx), nil
 				}
 				idx++

@@ -32,6 +32,7 @@ import (
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/plugin/tfplugin5"
@@ -133,7 +134,9 @@ type changeContext struct {
 	currentState map[string]any
 	// currentPrivate 为刷新后的最新基准 Private 字节切片。
 	currentPrivate []byte
-	// proposedNewState 为合成后的目标状态（删除时为 nil）。
+	// config 为已转为 TF unknown 格式的配置，供后续 RPC 使用。
+	config map[string]any
+	// proposedNewState 为合成后的目标状态（已转为 TF unknown 格式，删除时为 nil）。
 	proposedNewState map[string]any
 	// executorDiags 累积前置阶段产生的告警或错误诊断。
 	executorDiags []*tfplugin5.Diagnostic
@@ -183,11 +186,12 @@ func (a *TFPluginAdaptor) prepareChangeContext(kt *kit.Kit, in changeParams) (*c
 	out := &changeContext{
 		currentState:   in.priorState,
 		currentPrivate: priorPrivateBytes,
+		config:         toTFUnknowns(in.config),
 	}
 
 	// 创建或更新操作：先执行插件侧配置预校验，遇到 Error 诊断立即阻断，不触发 ReadResource 与 PlanResourceChange。
 	if in.config != nil {
-		valResp, valErr := a.lease.ValidateResourceTypeConfig(kt.Ctx, in.typeName, in.config)
+		valResp, valErr := a.lease.ValidateResourceTypeConfig(kt.Ctx, in.typeName, out.config)
 		if err := a.classifyRPCError(kt, in.typeName, valErr); err != nil {
 			return nil, err
 		}
@@ -211,13 +215,13 @@ func (a *TFPluginAdaptor) prepareChangeContext(kt *kit.Kit, in changeParams) (*c
 		}
 	}
 
-	// 删除操作的 proposedNewState 固定为 nil；创建与更新操作直接复用 iacplugin.ComposeProposedState 合成目标状态。
+	// 删除操作的 proposedNewState 为 nil；创建和更新操作先合成目标状态，再转为 TF unknown 格式。
 	if in.config != nil {
 		proposed, err := iacplugin.ComposeProposedState(resSchema.Block, out.currentState, in.config, in.recompute)
 		if err != nil {
 			return nil, err
 		}
-		out.proposedNewState = proposed
+		out.proposedNewState = toTFUnknowns(proposed)
 	}
 	return out, nil
 }
@@ -243,6 +247,14 @@ func (a *TFPluginAdaptor) refreshPriorState(kt *kit.Kit, in changeParams, priorP
 		newPrivate = readResp.Private
 	}
 	if readErr != nil {
+		next.validateFailed = true
+		return cvt.ValToPtr(next), nil
+	}
+	if _, hadUnknown := nullifyUnknowns(newState); hadUnknown {
+		next.executorDiags = append(next.executorDiags, &tfplugin5.Diagnostic{
+			Severity: tfplugin5.Diagnostic_ERROR,
+			Summary:  constant.TFPluginDiagStateNotWhollyKnown,
+		})
 		next.validateFailed = true
 		return cvt.ValToPtr(next), nil
 	}
@@ -276,7 +288,7 @@ func (a *TFPluginAdaptor) Execute(kt *kit.Kit, req *proto.ExecuteReq) (*proto.Ex
 		return buildSucceededExecuteResult(nil, nil, prep.executorDiags), nil
 	}
 
-	planResp, executorDiags, ok, err := a.planChange(kt, req.TypeName, req.Config, prep)
+	planResp, executorDiags, ok, err := a.planChange(kt, req.TypeName, prep)
 	if err != nil {
 		return nil, err
 	}
@@ -289,11 +301,11 @@ func (a *TFPluginAdaptor) Execute(kt *kit.Kit, req *proto.ExecuteReq) (*proto.Ex
 
 // planChange 调用 PlanResourceChange 并合并返回累积的诊断列表，不修改入参 prep。
 // 返回 ok == false 表示插件产生 Error 级诊断或空响应，调用方应终止后续步骤。
-func (a *TFPluginAdaptor) planChange(kt *kit.Kit, typeName string, config map[string]any,
+func (a *TFPluginAdaptor) planChange(kt *kit.Kit, typeName string,
 	prep *changeContext) (*types.PlanResult, []*tfplugin5.Diagnostic, bool, error) {
 
 	planResp, planErr := a.lease.PlanResourceChange(
-		kt.Ctx, typeName, prep.currentState, prep.proposedNewState, config, prep.currentPrivate)
+		kt.Ctx, typeName, prep.currentState, prep.proposedNewState, prep.config, prep.currentPrivate)
 	if err := a.classifyRPCError(kt, typeName, planErr); err != nil {
 		return nil, nil, false, err
 	}
@@ -307,12 +319,12 @@ func (a *TFPluginAdaptor) planChange(kt *kit.Kit, typeName string, config map[st
 	return planResp, executorDiags, true, nil
 }
 
-// applyPlannedChange 调用 ApplyResourceChange 应用变更计划，成功时返回最新状态，失败时按挽回策略返回中间状态。
+// applyPlannedChange 调用 ApplyResourceChange 应用变更计划，成功时返回最新状态，失败或含残留 unknown 时按挽回策略返回中间状态。
 func (a *TFPluginAdaptor) applyPlannedChange(kt *kit.Kit, req *proto.ExecuteReq, prep *changeContext,
 	planResp *types.PlanResult, priorDiags []*tfplugin5.Diagnostic) (*proto.ExecuteResult, error) {
 
 	applyResp, applyErr := a.lease.ApplyResourceChange(
-		kt.Ctx, req.TypeName, prep.currentState, planResp.PlannedState, req.Config, planResp.PlannedPrivate)
+		kt.Ctx, req.TypeName, prep.currentState, planResp.PlannedState, prep.config, planResp.PlannedPrivate)
 	if err := a.classifyRPCError(kt, req.TypeName, applyErr); err != nil {
 		return nil, err
 	}
@@ -324,11 +336,18 @@ func (a *TFPluginAdaptor) applyPlannedChange(kt *kit.Kit, req *proto.ExecuteReq,
 		applyPrivate = applyResp.Private
 		executorDiags = append(executorDiags, applyResp.Diagnostics...)
 	}
+	cleanedState, hadUnknown := nullifyUnknowns(applyState)
+	if hadUnknown {
+		executorDiags = append(executorDiags, &tfplugin5.Diagnostic{
+			Severity: tfplugin5.Diagnostic_ERROR,
+			Summary:  constant.TFPluginDiagStateNotWhollyKnown,
+		})
+		return a.buildFailedExecuteResult(prep, cleanedState, applyPrivate, executorDiags), nil
+	}
 	if applyErr != nil {
-		return a.buildFailedExecuteResult(prep, applyState, applyPrivate, executorDiags), nil
+		return a.buildFailedExecuteResult(prep, cleanedState, applyPrivate, executorDiags), nil
 	}
 
-	cleanedState, _ := nullifyUnknowns(applyState)
 	return buildSucceededExecuteResult(cleanedState, encodePrivate(applyPrivate), executorDiags), nil
 }
 
@@ -376,7 +395,7 @@ func (a *TFPluginAdaptor) buildFailedExecuteResult(prep *changeContext, applySta
 }
 
 // Plan 在同一进程 Lease 上串行执行前置校验/漂移刷新与 PlanResourceChange，
-// 并将 PlannedState 中的 codec.Unknown 递归替换为 nil、将 RequiresReplace 转换为路径字符串切片。
+// 将 PlannedState 中的 TF unknown 转为 HCM unknown 标记对象，并将 RequiresReplace 转换为路径字符串切片。
 func (a *TFPluginAdaptor) Plan(kt *kit.Kit, req *proto.PlanReq) (*proto.PlanResult, error) {
 	if req == nil {
 		return nil, errf.New(errf.InvalidParameter, "plan request is nil")
@@ -396,7 +415,7 @@ func (a *TFPluginAdaptor) Plan(kt *kit.Kit, req *proto.PlanReq) (*proto.PlanResu
 		return buildEmptyPlanResult(prep.executorDiags), nil
 	}
 
-	planResp, executorDiags, ok, err := a.planChange(kt, req.TypeName, req.Config, prep)
+	planResp, executorDiags, ok, err := a.planChange(kt, req.TypeName, prep)
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +425,7 @@ func (a *TFPluginAdaptor) Plan(kt *kit.Kit, req *proto.PlanReq) (*proto.PlanResu
 
 	var plannedState map[string]any
 	if req.Config != nil {
-		plannedState, _ = nullifyUnknowns(planResp.PlannedState)
+		plannedState, _ = toHCMUnknowns(planResp.PlannedState)
 	}
 	return &proto.PlanResult{
 		State:        plannedState,
@@ -513,7 +532,10 @@ func buildStateResult(rawState map[string]any, rawPrivate []byte, executorDiags 
 			Diagnostics: convertDiagnostics(executorDiags),
 		}
 	}
-	cleanedState, _ := nullifyUnknowns(rawState)
+	cleanedState, hadUnknown := nullifyUnknowns(rawState)
+	if hadUnknown {
+		return buildStateDiagnosticError(executorDiags, constant.TFPluginDiagStateNotWhollyKnown)
+	}
 	return &proto.StateResult{
 		State:       cleanedState,
 		Private:     encodePrivate(rawPrivate),
@@ -522,14 +544,14 @@ func buildStateResult(rawState map[string]any, rawPrivate []byte, executorDiags 
 	}
 }
 
-// ReadData 在同一进程 Lease 上串行执行 ValidateDataSourceConfig 与 ReadDataSource，
-// 并对空状态或残留 codec.Unknown 主动封装 Error Diagnostic。
+// ReadData 在同一进程 Lease 上执行数据源校验；若 config 含 unknown 则走延迟读取，否则执行真实 ReadDataSource。
 func (a *TFPluginAdaptor) ReadData(kt *kit.Kit, req *proto.ReadDataReq) (*proto.ReadDataResult, error) {
 	if req == nil {
 		return nil, errf.New(errf.InvalidParameter, "read_data request is nil")
 	}
 
-	executorDiags, ok, err := a.validateDataSource(kt, req.TypeName, req.Config)
+	tfConfig := toTFUnknowns(req.Config)
+	executorDiags, ok, err := a.validateDataSource(kt, req.TypeName, tfConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -540,7 +562,31 @@ func (a *TFPluginAdaptor) ReadData(kt *kit.Kit, req *proto.ReadDataReq) (*proto.
 		}, nil
 	}
 
-	return a.readValidatedDataSource(kt, req, executorDiags)
+	if specialvalue.ContainsUnknown(req.Config) {
+		return a.deferReadData(req.TypeName, req.Config, executorDiags)
+	}
+	return a.readValidatedDataSource(kt, req.TypeName, tfConfig, executorDiags)
+}
+
+func (a *TFPluginAdaptor) deferReadData(typeName string, config map[string]any,
+	executorDiags []*tfplugin5.Diagnostic) (*proto.ReadDataResult, error) {
+
+	if a.schema == nil || a.schema.DataSourceSchemas == nil {
+		return nil, errf.Newf(errf.InvalidParameter, "data source schema not found for %s", typeName)
+	}
+	dsSchema := a.schema.DataSourceSchemas[typeName]
+	if dsSchema == nil || dsSchema.Block == nil {
+		return nil, errf.Newf(errf.InvalidParameter, "data source schema block is nil for %s", typeName)
+	}
+
+	state, err := iacplugin.ComposeProposedState(dsSchema.Block, nil, config, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &proto.ReadDataResult{
+		State:       state,
+		Diagnostics: convertDiagnostics(executorDiags),
+	}, nil
 }
 
 func (a *TFPluginAdaptor) validateDataSource(kt *kit.Kit, typeName string, config map[string]any) (
@@ -557,11 +603,11 @@ func (a *TFPluginAdaptor) validateDataSource(kt *kit.Kit, typeName string, confi
 	return executorDiags, valErr == nil, nil
 }
 
-func (a *TFPluginAdaptor) readValidatedDataSource(kt *kit.Kit, req *proto.ReadDataReq,
+func (a *TFPluginAdaptor) readValidatedDataSource(kt *kit.Kit, typeName string, tfConfig map[string]any,
 	priorDiags []*tfplugin5.Diagnostic) (*proto.ReadDataResult, error) {
 
-	readResp, readErr := a.lease.ReadDataSource(kt.Ctx, req.TypeName, req.Config)
-	if err := a.classifyRPCError(kt, req.TypeName, readErr); err != nil {
+	readResp, readErr := a.lease.ReadDataSource(kt.Ctx, typeName, tfConfig)
+	if err := a.classifyRPCError(kt, typeName, readErr); err != nil {
 		return nil, err
 	}
 	executorDiags := priorDiags
@@ -584,13 +630,17 @@ func (a *TFPluginAdaptor) readValidatedDataSource(kt *kit.Kit, req *proto.ReadDa
 	}
 
 	cleanedState, hadUnknown := nullifyUnknowns(readResp.State)
-	diags := convertDiagnostics(executorDiags)
 	if hadUnknown {
-		diags = append(diags, newErrorDiagnostic(constant.TFPluginDiagStateNotWhollyKnown, ""))
+		diags := append(convertDiagnostics(executorDiags),
+			newErrorDiagnostic(constant.TFPluginDiagStateNotWhollyKnown, ""))
+		return &proto.ReadDataResult{
+			State:       nil,
+			Diagnostics: diags,
+		}, nil
 	}
 	return &proto.ReadDataResult{
 		State:       cleanedState,
-		Diagnostics: diags,
+		Diagnostics: convertDiagnostics(executorDiags),
 	}, nil
 }
 
@@ -600,15 +650,16 @@ func (a *TFPluginAdaptor) Validate(kt *kit.Kit, req *proto.ValidateReq) (*proto.
 		return nil, errf.New(errf.InvalidParameter, "validate request is nil")
 	}
 
+	tfConfig := toTFUnknowns(req.Config)
 	var (
 		resp *types.ValidateResult
 		err  error
 	)
 	switch req.ConfigType {
 	case proto.ConfigTypeResource:
-		resp, err = a.lease.ValidateResourceTypeConfig(kt.Ctx, req.TypeName, req.Config)
+		resp, err = a.lease.ValidateResourceTypeConfig(kt.Ctx, req.TypeName, tfConfig)
 	case proto.ConfigTypeDataSource:
-		resp, err = a.lease.ValidateDataSourceConfig(kt.Ctx, req.TypeName, req.Config)
+		resp, err = a.lease.ValidateDataSourceConfig(kt.Ctx, req.TypeName, tfConfig)
 	default:
 		return nil, errf.Newf(errf.InvalidParameter, "unsupported config_type %q", req.ConfigType)
 	}

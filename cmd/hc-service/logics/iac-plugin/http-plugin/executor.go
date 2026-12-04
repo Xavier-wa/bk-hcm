@@ -28,6 +28,7 @@ import (
 	proto "hcm/pkg/api/hc-service/iac-plugin"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacplugin"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
@@ -189,12 +190,17 @@ func (s *Service) prepareStateChange(kt *kit.Kit, pluginRec *coreplugin.IaCPlugi
 			return nil, "", nil, errf.Newf(errf.Aborted,
 				"refresh resource %s before change failed, err: %v", typeName, refErr)
 		}
-
 		if refreshData == nil {
 			logs.Errorf("refresh resource %s before change returned nil data, plugin: %s, rid: %s",
 				typeName, pluginRec.PluginName, kt.Rid)
 			return nil, "", nil, errf.Newf(errf.Aborted,
 				"refresh resource %s before change returned empty response", typeName)
+		}
+		if valErr := refreshData.ValidateResponse(); valErr != nil {
+			logs.Errorf("pre-refresh resource %s response invalid, plugin: %s, err: %v, rid: %s",
+				typeName, pluginRec.PluginName, valErr, kt.Rid)
+			return nil, "", nil, errf.Newf(errf.Aborted,
+				"pre-refresh resource %s response invalid: %v", typeName, valErr)
 		}
 
 		if refreshData.State == nil {
@@ -254,6 +260,11 @@ func (s *Service) Execute(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, schema *
 			req.TypeName, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "apply resource %s returned empty response", req.TypeName)
 	}
+	if valErr := applyData.ValidateResponse(); valErr != nil {
+		logs.Errorf("apply resource %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "apply resource %s response invalid: %v", req.TypeName, valErr)
+	}
 
 	state := applyData.State
 	if applyData.Status == enumor.IaCPluginTaskStatusFailed && state == nil && plan.refreshedState != nil {
@@ -303,6 +314,11 @@ func (s *Service) Plan(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, schema *cor
 			req.TypeName, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "plan resource %s returned empty response", req.TypeName)
 	}
+	if valErr := planData.ValidateResponse(); valErr != nil {
+		logs.Errorf("plan resource %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "plan resource %s response invalid: %v", req.TypeName, valErr)
+	}
 
 	return &proto.PlanResult{
 		State:        planData.State,
@@ -333,6 +349,11 @@ func (s *Service) GetResult(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, proper
 		logs.Errorf("get result for resource %s apply_id %s returned nil data, plugin: %s, rid: %s",
 			req.TypeName, req.ApplyID, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "get result for resource %s returned empty response", req.TypeName)
+	}
+	if valErr := data.ValidateResponse(); valErr != nil {
+		logs.Errorf("get result for resource %s apply_id %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, req.ApplyID, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "get result for resource %s response invalid: %v", req.TypeName, valErr)
 	}
 
 	return &proto.ExecuteResult{
@@ -369,6 +390,11 @@ func (s *Service) Stop(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, properties 
 		logs.Errorf("stop resource %s apply_id %s returned nil data, plugin: %s, rid: %s",
 			req.TypeName, req.ApplyID, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "stop resource %s returned empty response", req.TypeName)
+	}
+	if valErr := data.ValidateResponse(); valErr != nil {
+		logs.Errorf("stop resource %s apply_id %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, req.ApplyID, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "stop resource %s response invalid: %v", req.TypeName, valErr)
 	}
 
 	return &proto.ExecuteResult{
@@ -436,6 +462,11 @@ func (s *Service) Import(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, propertie
 			req.TypeName, req.ImportID, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "import resource %s returned empty response", req.TypeName)
 	}
+	if valErr := data.ValidateResponse(); valErr != nil {
+		logs.Errorf("import resource %s import_id %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, req.ImportID, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "import resource %s response invalid: %v", req.TypeName, valErr)
+	}
 
 	return &proto.StateResult{
 		State:    data.State,
@@ -468,6 +499,11 @@ func (s *Service) Refresh(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, properti
 			req.TypeName, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "refresh resource %s returned empty response", req.TypeName)
 	}
+	if valErr := data.ValidateResponse(); valErr != nil {
+		logs.Errorf("refresh resource %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "refresh resource %s response invalid: %v", req.TypeName, valErr)
+	}
 
 	return &proto.StateResult{
 		State:    data.State,
@@ -476,9 +512,13 @@ func (s *Service) Refresh(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, properti
 	}, nil
 }
 
-// ReadData encrypts launch_config and calls southbound ReadData.
-func (s *Service) ReadData(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, properties map[string]any,
-	req *proto.ReadDataReq) (*proto.ReadDataResult, error) {
+// ReadData handles deferred read when config contains unknown, or calls southbound ReadData otherwise.
+func (s *Service) ReadData(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, schema *coreplugin.PluginSchema,
+	properties map[string]any, req *proto.ReadDataReq) (*proto.ReadDataResult, error) {
+
+	if specialvalue.ContainsUnknown(req.Config) {
+		return s.deferReadData(kt, pluginRec, schema, properties, req)
+	}
 
 	cli, launchConfig, err := s.prepareCall(kt, pluginRec, properties)
 	if err != nil {
@@ -500,9 +540,62 @@ func (s *Service) ReadData(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, propert
 			req.TypeName, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "read_data %s returned empty response", req.TypeName)
 	}
+	if valErr := data.ValidateResponse(); valErr != nil {
+		logs.Errorf("read_data %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "read_data %s response invalid: %v", req.TypeName, valErr)
+	}
 
 	return &proto.ReadDataResult{
 		State: data.State,
+	}, nil
+}
+
+func (s *Service) deferReadData(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, schema *coreplugin.PluginSchema,
+	properties map[string]any, req *proto.ReadDataReq) (*proto.ReadDataResult, error) {
+
+	if schema == nil || schema.DataSourceSchemas == nil {
+		return nil, errf.Newf(errf.InvalidParameter, "data source schema not found for %s", req.TypeName)
+	}
+	dsSchema := schema.DataSourceSchemas[req.TypeName]
+	if dsSchema == nil || dsSchema.Block == nil {
+		return nil, errf.Newf(errf.InvalidParameter, "data source schema block is nil for %s", req.TypeName)
+	}
+
+	var diags []coreplugin.Diagnostic
+	if schema.Capabilities.Validate {
+		cli, launchConfig, err := s.prepareCall(kt, pluginRec, properties)
+		if err != nil {
+			return nil, err
+		}
+		valData, err := cli.Validate(kt, &plugin.ValidateReq{
+			TypeName:     req.TypeName,
+			LaunchConfig: launchConfig,
+			Config:       req.Config,
+		})
+		if err != nil {
+			logs.Errorf("validate data source %s before deferred read failed, plugin: %s, err: %v, rid: %s",
+				req.TypeName, pluginRec.PluginName, err, kt.Rid)
+			return nil, errf.Newf(errf.Aborted, "validate data source %s failed, err: %v", req.TypeName, err)
+		}
+		if valData == nil {
+			logs.Errorf("validate data source %s before deferred read returned nil data, plugin: %s, rid: %s",
+				req.TypeName, pluginRec.PluginName, kt.Rid)
+			return nil, errf.Newf(errf.Aborted, "validate data source %s returned empty response", req.TypeName)
+		}
+		diags = valData.Diagnostics
+		if !valData.IsPassed() {
+			return &proto.ReadDataResult{State: nil, Diagnostics: diags}, nil
+		}
+	}
+
+	state, err := logicsplugin.ComposeProposedState(dsSchema.Block, nil, req.Config, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &proto.ReadDataResult{
+		State:       state,
+		Diagnostics: diags,
 	}, nil
 }
 
@@ -531,6 +624,11 @@ func (s *Service) List(kt *kit.Kit, pluginRec *coreplugin.IaCPlugin, properties 
 		logs.Errorf("list resource %s returned nil data, plugin: %s, rid: %s",
 			req.TypeName, pluginRec.PluginName, kt.Rid)
 		return nil, errf.Newf(errf.Aborted, "list resource %s returned empty response", req.TypeName)
+	}
+	if valErr := plugin.ValidateListResponse(data); valErr != nil {
+		logs.Errorf("list resource %s response invalid, plugin: %s, err: %v, rid: %s",
+			req.TypeName, pluginRec.PluginName, valErr, kt.Rid)
+		return nil, errf.Newf(errf.Aborted, "list resource %s response invalid: %v", req.TypeName, valErr)
 	}
 
 	return data, nil

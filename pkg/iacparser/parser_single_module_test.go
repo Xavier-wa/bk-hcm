@@ -21,9 +21,12 @@ package iacparser
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/iac/specialvalue"
 	cvt "hcm/pkg/tools/converter"
 
 	"github.com/stretchr/testify/assert"
@@ -334,6 +337,7 @@ func TestParser_Parse_MapPathsAndLifecycle(t *testing.T) {
 		DependencyStates: map[string]map[string]any{"tencentcloud_vpc.main": {"id": "vpc-123"}},
 	})
 	assert.NoError(t, err)
+	assert.Empty(t, evaluated.UnknownPaths)
 	assert.Equal(t, map[string]any{
 		"tags": map[string]any{
 			"app.k8s.io/name": "vpc-123", "8080": "vpc-123", `a"b\c`: "vpc-123", "static": "ok",
@@ -342,7 +346,7 @@ func TestParser_Parse_MapPathsAndLifecycle(t *testing.T) {
 			"app.k8s.io/instance": map[string]any{"env": "prod", "value": "vpc-123"},
 			"中文.标签":               map[string]any{"value": "vpc-123"},
 		},
-	}, evaluated)
+	}, evaluated.Config)
 }
 
 // assertDecomposedHostBlock 检查 bkcmdb_host.web 节点的 Config、PendingExprs、DependsOn 和 Lifecycle。
@@ -529,24 +533,24 @@ func TestGoToCtyAndCtyToGo(t *testing.T) {
 	iVal := cvt.ValToPtr(int64(99))
 
 	// 测试 bool/string/int64 指针转成 cty.Value
-	cvBool, err := goToCty(bVal)
+	cvBool, err := goToCty(bVal, false)
 	assert.NoError(t, err)
 	assert.True(t, cvBool.True())
 
-	cvStr, err := goToCty(sVal)
+	cvStr, err := goToCty(sVal, false)
 	assert.NoError(t, err)
 	assert.Equal(t, "str", cvStr.AsString())
 
-	cvInt, err := goToCty(iVal)
+	cvInt, err := goToCty(iVal, false)
 	assert.NoError(t, err)
-	gvInt, err := ctyToGo(cvInt)
+	gvInt, err := ctyToGo(cvInt, false)
 	assert.NoError(t, err)
 	assert.Equal(t, int64(99), gvInt)
 
 	// 整数格式的 json.Number 转回 Go 类型时还原成 int64
-	cvJNum, err := goToCty(json.Number("213"))
+	cvJNum, err := goToCty(json.Number("213"), false)
 	assert.NoError(t, err)
-	gvJNum, err := ctyToGo(cvJNum)
+	gvJNum, err := ctyToGo(cvJNum, false)
 	assert.NoError(t, err)
 	assert.Equal(t, int64(213), gvJNum)
 
@@ -558,7 +562,7 @@ func TestGoToCtyAndCtyToGo(t *testing.T) {
 		"uints":   []any{int8(1), int16(2), int32(3), uint(4), uint8(5), uint16(6), uint32(7), uint64(8), float32(2.5)},
 	}
 	cpMap := deepCopyMap(complexGo)
-	cvComplex, err := goToCty(cpMap)
+	cvComplex, err := goToCty(cpMap, false)
 	assert.NoError(t, err)
 	hclLit, err := ctyValueToHCLString(cvComplex)
 	assert.NoError(t, err)
@@ -569,10 +573,49 @@ func TestGoToCtyAndCtyToGo(t *testing.T) {
 	assert.Equal(t, "null", nullLit)
 }
 
-// TestParser_Parse_ProviderConfigAndBinding tests provider decomposition, binding to resource/data/import blocks,
-// deep-copy isolation, same-name field isolation, nil defaults, and Stage 2 EvalBlock backfill.
-func TestParser_Parse_ProviderConfigAndBinding(t *testing.T) {
-	fullTF := `
+// TestGoToCty_ReservedKeyAndUnknown 验证 goToCty 对保留键与 unknown 标记对象的拦截与转换。
+func TestGoToCty_ReservedKeyAndUnknown(t *testing.T) {
+	// allowUnknown=false 时拒绝 unknown 标记对象及任意带保留键的 map
+	rejectStage1Cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "top-level unknown", val: specialvalue.NewUnknown()},
+		{name: "nested unknown", val: map[string]any{"tags": []any{specialvalue.NewUnknown()}}},
+		{name: "string map reserved key", val: map[string]string{constant.IaCSpecialValueKey: "unknown"}},
+	}
+	for _, tc := range rejectStage1Cases {
+		t.Run("disallow_"+tc.name, func(t *testing.T) {
+			_, err := goToCty(tc.val, false)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), constant.IaCSpecialValueKey)
+		})
+	}
+
+	// allowUnknown=true 时仅接受合法 unknown 对象，拒绝非法形态与 map[string]string
+	cv, err := goToCty(specialvalue.NewUnknown(), true)
+	assert.NoError(t, err)
+	assert.False(t, cv.IsKnown())
+
+	rejectStage2Cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "unknown with extra key", val: map[string]any{constant.IaCSpecialValueKey: "unknown", "extra": 1}},
+		{name: "invalid special value", val: map[string]any{constant.IaCSpecialValueKey: "other"}},
+		{name: "string map reserved key", val: map[string]string{constant.IaCSpecialValueKey: "unknown"}},
+	}
+	for _, tc := range rejectStage2Cases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			_, err := goToCty(tc.val, true)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), constant.IaCSpecialValueKey)
+		})
+	}
+}
+
+func buildProviderBindingFullTF() string {
+	return `
 variable "proto" { default = "https" }
 locals { sess = "hcm-sess" }
 provider "bkcmdb" {
@@ -606,6 +649,10 @@ resource "tencentcloud_vpc" "main" {
   region     = "resource-own-region"
   cidr_block = "10.0.0.0/16"
 }`
+}
+
+// TestParser_Parse_ProviderConfigTopPending tests top-level pending provider_config with nil static config.
+func TestParser_Parse_ProviderConfigTopPending(t *testing.T) {
 	topPendingOnlyTF := `
 provider "bkcmdb" { plugin_instance_id = "cmdb-01" }
 provider "tencentcloud" {
@@ -616,86 +663,84 @@ data "bkcmdb_set" "cluster"        { set_name = "sh" }
 resource "tencentcloud_vpc" "main" { cidr_block = "10.0.0.0/16" }`
 
 	parser := NewParser()
-	t.Run("top-level pending only keeps ProviderConfig nil and backfills in EvalBlock", func(t *testing.T) {
-		res, err := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(topPendingOnlyTF)}}})
-		assert.NoError(t, err)
-		vpc := res.Blocks[1]
-		assert.Nil(t, vpc.ProviderConfig)
-		assert.Equal(t, map[string]string{"region": "data.bkcmdb_set.cluster.region"}, vpc.ProviderPendingExprs)
-		assert.Equal(t, []string{"data.bkcmdb_set.cluster"}, vpc.DependsOn)
+	res, err := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(topPendingOnlyTF)}}})
+	assert.NoError(t, err)
+	vpc := res.Blocks[1]
+	assert.Nil(t, vpc.ProviderConfig)
+	assert.Equal(t, map[string]string{"region": "data.bkcmdb_set.cluster.region"}, vpc.ProviderPendingExprs)
+	assert.Equal(t, []string{"data.bkcmdb_set.cluster"}, vpc.DependsOn)
 
-		out, err := parser.EvalBlock(&EvalReq{
-			Config:           vpc.ProviderConfig,
-			PendingExprs:     vpc.ProviderPendingExprs,
-			DependencyStates: map[string]map[string]any{"data.bkcmdb_set.cluster": {"region": "ap-shanghai"}},
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, map[string]any{"region": "ap-shanghai"}, out)
+	out, err := parser.EvalBlock(&EvalReq{
+		Config:           vpc.ProviderConfig,
+		PendingExprs:     vpc.ProviderPendingExprs,
+		DependencyStates: map[string]map[string]any{"data.bkcmdb_set.cluster": {"region": "ap-shanghai"}},
 	})
+	assert.NoError(t, err)
+	assert.Empty(t, out.UnknownPaths)
+	assert.Equal(t, map[string]any{"region": "ap-shanghai"}, out.Config)
+}
 
-	t.Run("full provider decomposition, 3-kind binding, isolation, and EvalBlock backfill", func(t *testing.T) {
-		res, err := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(fullTF)}}})
-		assert.NoError(t, err)
-		assert.Len(t, res.Blocks, 4)
-
-		// Level 0: provider without extra attrs keeps nil fields and omits JSON keys
-		roleImp, dataBlk := res.Blocks[0], res.Blocks[1]
-		assert.Equal(t, "import.tencentcloud_cam_role.legacy", roleImp.BlockID)
-		assert.Nil(t, roleImp.ProviderConfig)
-		assert.Nil(t, roleImp.ProviderPendingExprs)
-		rawJSON, err := json.Marshal(roleImp)
-		assert.NoError(t, err)
-		assert.NotContains(t, string(rawJSON), "provider_config")
-		assert.NotContains(t, string(rawJSON), "provider_pending_exprs")
-
-		assert.Equal(t, "data.bkcmdb_set.cluster", dataBlk.BlockID)
-		assert.Equal(t, map[string]any{"endpoint": "http://cmdb.internal"}, dataBlk.ProviderConfig)
-
-		// Level 1: both import and resource receive stripped, decomposed provider config and sorted deps
-		subImp, vpcBlk := res.Blocks[2], res.Blocks[3]
-		wantCfg := map[string]any{
-			"protocol":    "HTTPS",
-			"endpoints":   map[string]any{"vpc": "vpc.internal", "cvm": nil},
-			"assume_role": []any{map[string]any{"role_arn": nil, "session_name": "hcm-sess"}},
-		}
-		wantPending := map[string]string{
-			"region":                 "data.bkcmdb_set.cluster.region",
-			"endpoints.cvm":          "data.bkcmdb_set.cluster.cvm_endpoint",
-			"assume_role.0.role_arn": "import.tencentcloud_cam_role.legacy.arn",
-		}
-		wantDeps := []string{"data.bkcmdb_set.cluster", "import.tencentcloud_cam_role.legacy"}
-		for _, blk := range []*Block{subImp, vpcBlk} {
-			assert.Equal(t, "tc-nj-01", blk.PluginInstanceID)
-			assert.Equal(t, wantCfg, blk.ProviderConfig)
-			assert.Equal(t, wantPending, blk.ProviderPendingExprs)
-			assert.Equal(t, wantDeps, blk.DependsOn)
-		}
-
-		// Same-name attribute isolation & deep-copy isolation across bound blocks
-		assert.Equal(t, map[string]any{"region": "resource-own-region", "cidr_block": "10.0.0.0/16"}, vpcBlk.Config)
-		vpcBlk.ProviderConfig["assume_role"].([]any)[0].(map[string]any)["session_name"] = "MUTATED"
-		vpcBlk.ProviderConfig["endpoints"].(map[string]any)["vpc"] = "MUTATED"
-		vpcBlk.ProviderPendingExprs["region"] = "MUTATED"
-		assert.Equal(t, wantCfg, subImp.ProviderConfig)
-		assert.Equal(t, wantPending, subImp.ProviderPendingExprs)
-
-		// Stage 2 EvalBlock backfill
-		evaluated, err := parser.EvalBlock(&EvalReq{
-			Config:       subImp.ProviderConfig,
-			PendingExprs: subImp.ProviderPendingExprs,
-			DependencyStates: map[string]map[string]any{
-				"data.bkcmdb_set.cluster":             {"region": "ap-nanjing", "cvm_endpoint": "cvm.nj.internal"},
-				"import.tencentcloud_cam_role.legacy": {"arn": "qcs::cam::uin/1001:roleName/hcm-worker"},
-			},
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, map[string]any{
-			"protocol":    "HTTPS",
-			"region":      "ap-nanjing",
-			"endpoints":   map[string]any{"vpc": "vpc.internal", "cvm": "cvm.nj.internal"},
-			"assume_role": []any{map[string]any{"role_arn": "qcs::cam::uin/1001:roleName/hcm-worker", "session_name": "hcm-sess"}},
-		}, evaluated)
+// TestParser_Parse_ProviderConfigAndBinding tests provider decomposition, 3-kind binding, isolation, and EvalBlock.
+func TestParser_Parse_ProviderConfigAndBinding(t *testing.T) {
+	parser := NewParser()
+	res, err := parser.Parse(&ParseReq{
+		Modules: map[string]map[string][]byte{".": {"main.tf": []byte(buildProviderBindingFullTF())}},
 	})
+	assert.NoError(t, err)
+	assert.Len(t, res.Blocks, 4)
+
+	roleImp, dataBlk := res.Blocks[0], res.Blocks[1]
+	assert.Equal(t, "import.tencentcloud_cam_role.legacy", roleImp.BlockID)
+	assert.Nil(t, roleImp.ProviderConfig)
+	assert.Nil(t, roleImp.ProviderPendingExprs)
+	rawJSON, err := json.Marshal(roleImp)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(rawJSON), "provider_config")
+	assert.NotContains(t, string(rawJSON), "provider_pending_exprs")
+	assert.Equal(t, map[string]any{"endpoint": "http://cmdb.internal"}, dataBlk.ProviderConfig)
+
+	subImp, vpcBlk := res.Blocks[2], res.Blocks[3]
+	wantCfg := map[string]any{
+		"protocol":    "HTTPS",
+		"endpoints":   map[string]any{"vpc": "vpc.internal", "cvm": nil},
+		"assume_role": []any{map[string]any{"role_arn": nil, "session_name": "hcm-sess"}},
+	}
+	wantPending := map[string]string{
+		"region":                  "data.bkcmdb_set.cluster.region",
+		`endpoints["cvm"]`:        "data.bkcmdb_set.cluster.cvm_endpoint",
+		"assume_role[0].role_arn": "import.tencentcloud_cam_role.legacy.arn",
+	}
+	wantDeps := []string{"data.bkcmdb_set.cluster", "import.tencentcloud_cam_role.legacy"}
+	for _, blk := range []*Block{subImp, vpcBlk} {
+		assert.Equal(t, "tc-nj-01", blk.PluginInstanceID)
+		assert.Equal(t, wantCfg, blk.ProviderConfig)
+		assert.Equal(t, wantPending, blk.ProviderPendingExprs)
+		assert.Equal(t, wantDeps, blk.DependsOn)
+	}
+
+	assert.Equal(t, map[string]any{"region": "resource-own-region", "cidr_block": "10.0.0.0/16"}, vpcBlk.Config)
+	vpcBlk.ProviderConfig["assume_role"].([]any)[0].(map[string]any)["session_name"] = "MUTATED"
+	vpcBlk.ProviderConfig["endpoints"].(map[string]any)["vpc"] = "MUTATED"
+	vpcBlk.ProviderPendingExprs["region"] = "MUTATED"
+	assert.Equal(t, wantCfg, subImp.ProviderConfig)
+	assert.Equal(t, wantPending, subImp.ProviderPendingExprs)
+
+	evaluated, err := parser.EvalBlock(&EvalReq{
+		Config:       subImp.ProviderConfig,
+		PendingExprs: subImp.ProviderPendingExprs,
+		DependencyStates: map[string]map[string]any{
+			"data.bkcmdb_set.cluster":             {"region": "ap-nanjing", "cvm_endpoint": "cvm.nj.internal"},
+			"import.tencentcloud_cam_role.legacy": {"arn": "qcs::cam::uin/1001:roleName/hcm-worker"},
+		},
+	})
+	assert.NoError(t, err)
+	assert.Empty(t, evaluated.UnknownPaths)
+	assert.Equal(t, map[string]any{
+		"protocol":    "HTTPS",
+		"region":      "ap-nanjing",
+		"endpoints":   map[string]any{"vpc": "vpc.internal", "cvm": "cvm.nj.internal"},
+		"assume_role": []any{map[string]any{"role_arn": "qcs::cam::uin/1001:roleName/hcm-worker", "session_name": "hcm-sess"}},
+	}, evaluated.Config)
 }
 
 // TestParser_Parse_ProviderErrors tests invalid provider meta-args, disallowed lifecycle block, undefined refs, and self-cycles.
@@ -744,4 +789,173 @@ func TestParser_Parse_ProviderErrors(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.errContains)
 		})
 	}
+}
+
+func TestParser_Parse_ReservedKeyAntiInjection(t *testing.T) {
+	cases := []struct {
+		name string
+		req  *ParseReq
+	}{
+		{
+			name: "reserved key in nested ParseReq.Vars",
+			req: &ParseReq{
+				Vars: map[string]any{"tags": map[string]any{"__hcm_special__": "unknown"}},
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+variable "tags" {}
+provider "tencentcloud" { plugin_instance_id = "001" }
+resource "tencentcloud_vpc" "v" { tags = var.tags }
+`)}},
+			},
+		},
+		{
+			name: "reserved key in object literal",
+			req: &ParseReq{
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+provider "tencentcloud" { plugin_instance_id = "001" }
+resource "tencentcloud_vpc" "v" { tags = { "__hcm_special__" = "unknown" } }
+`)}},
+			},
+		},
+		{
+			name: "reserved key via dynamic object key",
+			req: &ParseReq{
+				Vars: map[string]any{"k": "__hcm_special__"},
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+variable "k" { type = string }
+provider "tencentcloud" { plugin_instance_id = "001" }
+resource "tencentcloud_vpc" "v" { tags = { (var.k) = "unknown" } }
+`)}},
+			},
+		},
+		{
+			name: "reserved key via jsondecode",
+			req: &ParseReq{
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+provider "tencentcloud" { plugin_instance_id = "001" }
+resource "tencentcloud_vpc" "v" { tags = jsondecode("{\"__hcm_special__\":\"unknown\"}") }
+`)}},
+			},
+		},
+		{
+			name: "reserved key via zipmap",
+			req: &ParseReq{
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+provider "tencentcloud" { plugin_instance_id = "001" }
+resource "tencentcloud_vpc" "v" { tags = zipmap(["__hcm_special__"], ["unknown"]) }
+`)}},
+			},
+		},
+		{
+			name: "reserved key inside provider block config",
+			req: &ParseReq{
+				Modules: map[string]map[string][]byte{".": {"main.tf": []byte(`
+provider "tencentcloud" {
+  plugin_instance_id = "001"
+  endpoints          = { "__hcm_special__" = "unknown" }
+}
+resource "tencentcloud_vpc" "v" { name = "ok" }
+`)}},
+			},
+		},
+	}
+
+	parser := NewParser()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := parser.Parse(tc.req)
+			assert.Error(t, err)
+			assert.Nil(t, res)
+			assert.Contains(t, err.Error(), "__hcm_special__")
+		})
+	}
+}
+
+func TestParser_Parse_DynamicImportID(t *testing.T) {
+	parser := NewParser()
+
+	// 1. Dynamic import.id referencing data source + provider_config binding
+	dynTF := `
+provider "tencentcloud" {
+  plugin_instance_id = "001"
+  region             = "ap-nanjing"
+}
+data "tencentcloud_vpc" "q" { name = "corp" }
+import {
+  to = tencentcloud_vpc.existing
+  id = data.tencentcloud_vpc.q.id
+}
+`
+	res, err := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(dynTF)}}})
+	assert.NoError(t, err)
+	assert.Len(t, res.Blocks, 2)
+	assert.Equal(t, "data.tencentcloud_vpc.q", res.Blocks[0].BlockID)
+	assert.Equal(t, "import.tencentcloud_vpc.existing", res.Blocks[1].BlockID)
+	assert.Equal(t, []string{"data.tencentcloud_vpc.q"}, res.Blocks[1].DependsOn)
+	assert.Equal(t, map[string]any{}, res.Blocks[1].Config)
+	assert.Equal(t, map[string]string{"import_id": "data.tencentcloud_vpc.q.id"}, res.Blocks[1].PendingExprs)
+	assert.Equal(t, map[string]any{"region": "ap-nanjing"}, res.Blocks[1].ProviderConfig)
+
+	// 2. Static primitive import.id (number / bool) implicitly converted to string, matching Terraform
+	for _, tc := range []struct {
+		name   string
+		idExpr string
+		want   string
+	}{
+		{name: "number", idExpr: `12345`, want: "12345"},
+		{name: "bool", idExpr: `true`, want: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := fmt.Sprintf(`
+provider "tencentcloud" { plugin_instance_id = "001" }
+import {
+  to = tencentcloud_vpc.existing
+  id = %s
+}
+`, tc.idExpr)
+			parsed, parseErr := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(tf)}}})
+			assert.NoError(t, parseErr)
+			if assert.Len(t, parsed.Blocks, 1) {
+				assert.Equal(t, map[string]any{"import_id": tc.want}, parsed.Blocks[0].Config)
+				assert.Nil(t, parsed.Blocks[0].PendingExprs)
+			}
+		})
+	}
+
+	// 3. Static null, empty/blank string, or non-primitive (list/object) import.id rejected in stage 1
+	for _, tc := range []struct {
+		name   string
+		idExpr string
+	}{
+		{name: "null", idExpr: `null`},
+		{name: "empty string", idExpr: `""`},
+		{name: "blank string", idExpr: `"   "`},
+		{name: "list", idExpr: `[1, 2]`},
+		{name: "object", idExpr: `{ a = 1 }`},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			badTF := fmt.Sprintf(`
+provider "tencentcloud" { plugin_instance_id = "001" }
+import {
+  to = tencentcloud_vpc.existing
+  id = %s
+}
+`, tc.idExpr)
+			_, parseErr := parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(badTF)}}})
+			assert.Error(t, parseErr)
+			assert.Contains(t, parseErr.Error(), "import id")
+		})
+	}
+
+	// 4. Cycle between dynamic import.id and target resource rejected in stage 1
+	cycleTF := `
+provider "tencentcloud" { plugin_instance_id = "001" }
+import {
+  to = tencentcloud_vpc.existing
+  id = tencentcloud_vpc.existing.id
+}
+resource "tencentcloud_vpc" "existing" { name = "corp" }
+`
+	_, err = parser.Parse(&ParseReq{Modules: map[string]map[string][]byte{".": {"main.tf": []byte(cycleTF)}}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cycle")
 }

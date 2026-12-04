@@ -2,7 +2,6 @@
 
 ## Purpose
 定义 HCM `hc-service` 插件与实例路由器（`cmd/hc-service/logics/iac-plugin/router`）的最高版本 `enabled` 状态门控、活跃 Schema 类型（区分资源与数据源）与 9 项 `capabilities` 能力位门控、基于 `PluginInstanceManager.GetPluginInstance` 的实例读取（含 `attrs` 与已解密 `secret_attrs` 同构树深度合并）与跨插件归属强校验、北向无实例接口 `GetSchema`（零南向调用）与 `Health`（南向探活），以及按协议路由分发规范。
-
 ## Requirements
 ### Requirement: 插件最高版本启用态校验（规则 R-001）
 系统 SHALL 在 `router.Service` 处理北向请求（除 `Health` 与指定了 `plugin_version` 的 `GetSchema` 外）时，查询 `data-service` 的 `iac_plugin` 表中 `plugin_name = req.plugin` 的全部记录，并通过 `iacplugin.Latest(records)` 选取最高版本记录：
@@ -34,18 +33,18 @@
 
 ### Requirement: 插件实例归属强校验与同构树深度合并复用（规则 R-001）
 系统 SHALL 在 `router.Service` 中通过 `plugininst.PluginInstanceManager.GetPluginInstance(kt, instanceID)` 读取 `plugin_instance_id` 对应的插件实例记录并完成 `attrs` / `secret_attrs` 同构树深度合并与归属强校验：
-- 若实例不存在，系统 MUST 返回 `errf.RecordNotFound`（`2000003`）；
+- 若实例不存在，系统 MUST 返回 `errf.RecordNotFound`（`code=2000003`）；
 - `PluginInstanceManager.GetPluginInstance` 内部将普通属性树 `attrs` 与已由 `data-service` 解密的敏感属性树 `secret_attrs` 递归深度合并（嵌套 `map[string]any` 同名键递归合并子节点，`[]any` 按下标逐元素递归合并子节点，标量叶子以 `secret_attrs` 覆盖或填入）还原为完整明文 `inst.Properties`；
-- `router.Service` MUST 强校验 `inst.PluginName == req.Plugin`，若不一致则直接返回 `errf.InvalidParameter`（`2000001`），严防跨插件混用实例套取凭证，且严禁在任何级别日志或错误消息中打印明文属性值；
-- 当插件 `protocol == "http"` 时，组装 `*RouteContext`（含 `IaCPlugin`、`PluginSchema`、合并后的明文 `Properties`）分发至 `*httpplugin.Service` 对应方法；当 `protocol` 为其他未实现通道（如 `tf_provider`）时返回 `errf.Aborted`（`2000006`）。
+- `router.Service` MUST 强校验 `inst.PluginName == req.Plugin`，若不一致则直接返回 `errf.InvalidParameter`（`code=2000001`），严防跨插件混用实例套取凭证，且严禁在任何级别日志或错误消息中打印明文属性值；
+- 当插件 `protocol == "http"` 时，组装 `*RouteContext`（含 `IaCPlugin`、`PluginSchema`、合并后的明文 `Properties`）分发至 `*httpplugin.Service` 对应方法，其中 `ReadData` MUST 向 `s.httpPlugin.ReadData` 透传已缓存的 `routeCtx.Schema`（支撑三方 HTTP 插件在入参含 `unknown` 时基于数据源 `Schema` 执行延迟读取与 `Capabilities.Validate` 判定）；当插件 `protocol == "tf_provider"` 时获取进程池租约构造 `*adaptor.TFPluginAdaptor` 分发执行；未知协议返回 `errf.Aborted`（`code=2000006`）。
 
-#### Scenario: 实例归属匹配且同构树深度合并成功分发
-- **WHEN** 插件 `bkcmdb` 处于 `enabled` 状态，实例 `"00000002"` 的 `plugin_name="bkcmdb"`、`attrs={"bk_paas_host":"https://paas.example.com"}`、`secret_attrs={"token":"tok_123"}`
-- **THEN** `router.Service` 通过 `PluginInstanceManager.GetPluginInstance` 获取合并后的明文 `Properties={"bk_paas_host":"https://paas.example.com","token":"tok_123"}`，校验归属通过并组装 `RouteContext` 分发至 `*httpplugin.Service`
+#### Scenario: 实例归属匹配且 ReadData 向 HTTP 执行器透传 Schema 成功分发
+- **WHEN** 插件 `bkcmdb` 处于 `enabled` 状态，实例 `"00000002"` 的 `plugin_name="bkcmdb"`、`attrs={"bk_paas_host":"https://paas.example.com"}`、`secret_attrs={"token":"tok_123"}`，调用 `router.Service.ReadData`（含延迟读取与真实读取场景）
+- **THEN** `router.Service` 获取合并后的明文 `Properties`、校验归属通过并将 `routeCtx.Schema` 透传至 `httpPlugin.ReadData`（全程日志不打印明文 `Properties`）
 
 #### Scenario: 跨插件混用实例或实例不存在时拒绝访问
 - **WHEN** 请求 `plugin="bkcmdb"` 但传入的 `plugin_instance_id` 归属 `tencentcloud`（`inst.PluginName != "bkcmdb"`），或 `plugin_instance_id` 在数据库中不存在
-- **THEN** `router.Service` 分别返回 `errf.InvalidParameter`（`2000001`）或 `errf.RecordNotFound`（`2000003`），不向 `bkcmdb` 网关发送任何请求
+- **THEN** `router.Service` 分别返回 `errf.InvalidParameter`（`code=2000001`）或 `errf.RecordNotFound`（`code=2000003`），不向 `bkcmdb` 网关发送任何请求
 
 ### Requirement: 北向无实例接口 GetSchema（零南向调用）与 Health 探活（规则 R-007）
 系统 SHALL 提供无需 `plugin_instance_id` 的北向 `GetSchema` 与 `Health` 接口：
@@ -59,3 +58,4 @@
 #### Scenario: GetSchema 查询不存在的插件/版本或 Health 探活三方网关失败
 - **WHEN** ① 调用 `GetSchema` 查询不存在的插件 `not_exist` 或不存在的版本 `9.9.9`；或 ② 调用 `Health` 时三方插件网关不可达或返回非 0 错误
 - **THEN** ① 返回 `errf.RecordNotFound`（`code=2000003, data=nil`）；② 返回 `errf.Aborted`（`code=2000006, data=nil`）
+

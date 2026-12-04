@@ -171,7 +171,7 @@ func splitAndValidateAttribute(attr *tfjson.SchemaAttribute, val any, fieldPath 
 	// 由于 cty.Type 仅描述数据结构与元素类型，不包含子字段级的 Sensitive 元数据，
 	// 因此完成递归类型校验后，直接按当前属性外层的 Sensitive 标记将整个属性值归入 attrs 或 secretAttrs。
 	if attr.AttributeType != cty.NilType {
-		if err := pluginschema.ValidateCtyType(attr.AttributeType, val, fieldPath); err != nil {
+		if err := pluginschema.ValidateCtyType(attr.AttributeType, val, fieldPath, false); err != nil {
 			return nil, nil, false, false, err
 		}
 	}

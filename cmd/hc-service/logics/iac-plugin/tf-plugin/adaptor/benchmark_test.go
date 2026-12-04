@@ -21,12 +21,16 @@ package adaptor
 
 import (
 	"encoding/base64"
+	"fmt"
+	"math/big"
 	"sort"
 	"sync"
 	"testing"
 	"time"
 
+	"hcm/cmd/hc-service/types"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	cvt "hcm/pkg/tools/converter"
 )
@@ -36,11 +40,26 @@ var (
 	benchP99Ms   float64
 )
 
+func newBenchMockProvider() *mockProvider {
+	return &mockProvider{
+		applyFn: func(_ string, _, _, _ map[string]any, priv []byte) (*types.ApplyResult, error) {
+			return &types.ApplyResult{
+				NewState: map[string]any{
+					"id":            "ins-bench-01",
+					"instance_name": "vm-bench-new",
+					"image_id":      "img-bench-old",
+				},
+				Private: priv,
+			}, nil
+		},
+	}
+}
+
 // BenchmarkTFPluginAdaptorExecute 基准测试在 Schema 命中与内存 Mock ProviderIF 条件下，
 // 单次 Execute 全链路（静态校验 + ValidateResourceTypeConfig + ReadResource + ComposeProposedState +
 // PlanResourceChange + ApplyResourceChange + nullifyUnknowns + Close）进程内编排耗时，校验 1,000 次 P99 < 5ms。
 func BenchmarkTFPluginAdaptorExecute(b *testing.B) {
-	mp := &mockProvider{}
+	mp := newBenchMockProvider()
 	schema := buildTestPluginSchema()
 	kt := kit.New()
 	privB64 := base64.StdEncoding.EncodeToString([]byte("bench-private-bytes"))
@@ -114,4 +133,35 @@ func BenchmarkTFPluginAdaptorExecute(b *testing.B) {
 		adp.Close()
 	}
 	b.ReportMetric(benchP99Ms, "p99_ms")
+}
+
+func buildNestedAdaptorBenchmarkState() map[string]any {
+	root := make(map[string]any, 10)
+	for i := 0; i < 10; i++ {
+		lvl2 := make(map[string]any, 5)
+		for j := 0; j < 5; j++ {
+			lvl2[fmt.Sprintf("sub_%d", j)] = map[string]any{
+				"k1": fmt.Sprintf("val-%d-%d", i, j),
+				"k2": map[string]any{
+					"num": big.NewFloat(float64(i*10 + j)),
+					"unk": specialvalue.NewUnknown(),
+				},
+			}
+		}
+		root[fmt.Sprintf("sec_%d", i)] = lvl2
+	}
+	return root
+}
+
+// BenchmarkSpecialValue 测试 100 字段 4 层嵌套状态下协议 unknown 与 codec.Unknown 双向转换耗时（< 1ms）。
+func BenchmarkSpecialValue(b *testing.B) {
+	protoState := buildNestedAdaptorBenchmarkState()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tfState := toTFUnknowns(protoState)
+		back, hadUnknown := toHCMUnknowns(tfState)
+		if !hadUnknown || len(back) == 0 {
+			b.Fatal("expected unknown preserved")
+		}
+	}
 }

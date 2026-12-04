@@ -27,6 +27,7 @@ import (
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/iac/iacstate"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacparser"
 	cvt "hcm/pkg/tools/converter"
 
@@ -286,17 +287,24 @@ func TestPlanAndApplyTaskResultJSONContracts(t *testing.T) {
 	assert.NotContains(t, string(rawNil), `"has_diff"`)
 
 	falseDiff := taskserver.PlanTaskResult{
-		BlockID: "tencentcloud_vpc.main",
-		Status:  enumor.PlanTaskStatusSucceeded,
-		HasDiff: cvt.ValToPtr(false),
+		BlockID:      "tencentcloud_vpc.main",
+		Status:       enumor.PlanTaskStatusSucceeded,
+		PlannedState: map[string]any{"id": specialvalue.NewUnknown()},
+		UnknownPaths: []string{"id"},
+		HasDiff:      cvt.ValToPtr(false),
 	}
 	rawFalse, err := json.Marshal(falseDiff)
 	require.NoError(t, err)
 	assert.Contains(t, string(rawFalse), `"has_diff":false`)
+	assert.Contains(t, string(rawFalse), `"__hcm_special__":"unknown"`)
+	assert.Contains(t, string(rawFalse), `"unknown_paths":["id"]`)
 	var decodedFalse taskserver.PlanTaskResult
 	require.NoError(t, json.Unmarshal(rawFalse, &decodedFalse))
 	require.NotNil(t, decodedFalse.HasDiff)
 	assert.False(t, cvt.PtrToVal(decodedFalse.HasDiff))
+	assert.True(t, specialvalue.IsUnknown(decodedFalse.PlannedState["id"]))
+	assert.Equal(t, []string{"id"}, decodedFalse.UnknownPaths)
+	assert.NotContains(t, string(rawNil), `"unknown_paths"`)
 
 	held := taskserver.ApplyTaskResult{
 		ApplyID: "itsm-req-001",

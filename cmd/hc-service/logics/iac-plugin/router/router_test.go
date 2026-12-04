@@ -53,6 +53,7 @@ import (
 	"hcm/pkg/criteria/errf"
 	tableplugin "hcm/pkg/dal/table/plugin"
 	"hcm/pkg/dal/table/types"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/plugin/tfplugin5"
@@ -239,7 +240,14 @@ func newTestPluginSchema(name, version string, cap coreplugin.Capabilities) *cor
 				},
 			},
 			DataSourceSchemas: map[string]*tfjson.Schema{
-				name + "_biz": {Block: &tfjson.SchemaBlock{}},
+				name + "_biz": {
+					Block: &tfjson.SchemaBlock{
+						Attributes: map[string]*tfjson.SchemaAttribute{
+							"bk_biz_name": {AttributeType: cty.String, Optional: true},
+							"bk_biz_id":   {AttributeType: cty.Number, Computed: true},
+						},
+					},
+				},
 			},
 		},
 	}
@@ -421,6 +429,17 @@ func TestRouter_SchemaTypeAndCapabilitiesGating(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int32(2), atomic.LoadInt32(&sbCli.calls))
 
+	// Deferred ReadData passes routeCtx.Schema to httpPlugin without calling southbound /read_data
+	deferredRes, err := r.ReadData(kt, &proto.ReadDataReq{
+		CommonInstanceReq: proto.CommonInstanceReq{
+			Plugin: "bkcmdb", PluginInstanceID: "00000002", TypeName: "bkcmdb_biz",
+		},
+		Config: map[string]any{"bk_biz_name": specialvalue.NewUnknown()},
+	})
+	assert.NoError(t, err)
+	assert.True(t, specialvalue.IsUnknown(deferredRes.State["bk_biz_id"]))
+	assert.Equal(t, int32(2), atomic.LoadInt32(&sbCli.calls))
+
 	// Negative type_name not in schema
 	_, err = r.Resolve(kt, proto.CommonInstanceReq{
 		Plugin: "bkcmdb", PluginInstanceID: "00000002", TypeName: "bkcmdb_unknown",
@@ -566,8 +585,16 @@ func (s *testTFProviderServer) PlanResourceChange(_ context.Context,
 func (s *testTFProviderServer) ApplyResourceChange(_ context.Context,
 	req *tfplugin5.ApplyResourceChange_Request) (*tfplugin5.ApplyResourceChange_Response, error) {
 
+	dv, err := (codec.Codec{}).Encode(testProtoSchema(), map[string]any{
+		"a":          1,
+		"bk_host_id": 1001,
+		"id":         "res-1",
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &tfplugin5.ApplyResourceChange_Response{
-		NewState: req.GetPlannedState(),
+		NewState: dv,
 		Private:  req.GetPlannedPrivate(),
 	}, nil
 }

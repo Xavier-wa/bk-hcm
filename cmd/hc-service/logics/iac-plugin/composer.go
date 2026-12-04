@@ -27,6 +27,7 @@ import (
 
 	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/iac/specialvalue"
 
 	tfjson "github.com/hashicorp/terraform-json"
 	"github.com/zclconf/go-cty/cty"
@@ -80,8 +81,8 @@ func ValidateConfigAndRecompute(block *tfjson.SchemaBlock, config map[string]any
 //     "instance_id":   "ins-1",   // 纯 computed：沿用 priorState
 //     "instance_name": "new",     // required：取 config
 //     "data_disks": [
-//     {"disk_id": "d-1", "disk_size": 100, "kms_key_id": nil}, // [0] 对齐旧项：disk_id 沿用，kms_key_id 命中 recompute 置 nil
-//     {"disk_id": nil,   "disk_size": 200, "kms_key_id": nil}, // [1] 新增元素：priorItem=nil，按创建规则置 nil
+//     {"disk_id": "d-1", "disk_size": 100, "kms_key_id": {"__hcm_special__": "unknown"}}, // [0] 命中 recompute 置 unknown
+//     {"disk_id": {"__hcm_special__": "unknown"}, "disk_size": 200, "kms_key_id": {"__hcm_special__": "unknown"}}, // [1] 新增元素置 unknown
 //     ]
 //     }
 func ComposeProposedState(block *tfjson.SchemaBlock, priorState, config map[string]any,
@@ -203,12 +204,15 @@ func validateBlockConfig(block *tfjson.SchemaBlock, config map[string]any, prefi
 				isBlock = true
 			}
 			if attr.AttributeNestedType == nil && attr.AttributeType != cty.NilType {
-				if err := pluginschema.ValidateCtyType(attr.AttributeType, v, fieldPath); err != nil {
+				if err := pluginschema.ValidateCtyType(attr.AttributeType, v, fieldPath, true); err != nil {
 					return err
 				}
 			}
 		}
 		if isBlock && bt != nil && v != nil {
+			if specialvalue.IsUnknown(v) {
+				continue
+			}
 			if err := validateNestedBlockConfig(bt, v, fieldPath); err != nil {
 				return err
 			}
@@ -245,6 +249,9 @@ func validateMapNestedBlock(block *tfjson.SchemaBlock, val any, fieldPath string
 		return errf.Newf(errf.InvalidParameter, "nested block %q expects map of objects", fieldPath)
 	}
 	for k, item := range outerMap {
+		if specialvalue.IsUnknown(item) {
+			continue
+		}
 		itemPath := fmt.Sprintf("%s[%q]", fieldPath, k)
 		itemMap, ok := item.(map[string]any)
 		if !ok {
@@ -263,6 +270,9 @@ func validateSliceNestedBlock(block *tfjson.SchemaBlock, val any, fieldPath stri
 		return errf.Newf(errf.InvalidParameter, "nested block %q expects array of objects", fieldPath)
 	}
 	for i, item := range sliceVal {
+		if specialvalue.IsUnknown(item) {
+			continue
+		}
 		itemPath := fmt.Sprintf("%s[%d]", fieldPath, i)
 		itemMap, ok := item.(map[string]any)
 		if !ok {
@@ -303,6 +313,10 @@ func composeBlockState(block *tfjson.SchemaBlock, priorState, config map[string]
 			proposed[name] = val
 			continue
 		}
+		if specialvalue.IsUnknown(val) {
+			proposed[name] = specialvalue.NewUnknown()
+			continue
+		}
 		var rawPrior any
 		if priorState != nil {
 			rawPrior = priorState[name]
@@ -316,6 +330,7 @@ func composeBlockState(block *tfjson.SchemaBlock, priorState, config map[string]
 
 // composeNestedAttrValue 处理 Plugin Framework 风格的嵌套属性（AttributeNestedType）：
 //   - 若用户在 config 中未传该外层属性（或传 nil）：退化为按外层 attr 自身的 Optional/Computed 规则处理；
+//   - 若用户在 config 中传入了合法 unknown 标记对象：直接原位返回 unknown；
 //   - 若用户在 config 中传入了非 nil 的子对象：将其与 priorState[name] 对齐递归合成。
 func composeNestedAttrValue(name string, fieldPath []recomputeStep, attr *tfjson.SchemaAttribute,
 	priorState, config map[string]any, patterns [][]recomputeStep) any {
@@ -323,6 +338,9 @@ func composeNestedAttrValue(name string, fieldPath []recomputeStep, attr *tfjson
 	rawCfg, hasCfg := config[name]
 	if !hasCfg || rawCfg == nil {
 		return composeAttributeValue(name, fieldPath, attr, priorState, config, patterns)
+	}
+	if specialvalue.IsUnknown(rawCfg) {
+		return specialvalue.NewUnknown()
 	}
 	var rawPrior any
 	if priorState != nil {
@@ -335,10 +353,14 @@ func composeNestedAttrValue(name string, fieldPath []recomputeStep, attr *tfjson
 // composeNestedBlockValue 按 NestingMode 将嵌套块的旧状态 rawPrior 与新配置 rawCfg 对齐并递归合成：
 //   - Single / Group：priorMap 与 cfgMap 一对一对齐；
 //   - Map：           按字典 key 对齐 priorOuter[k] 与 cfgOuter[k]，追加 MapKey(k) 步骤；
-//   - List / Set：    按下标 i 对齐 priorSlice[i] 与 cfgSlice[i]，追加 Index(i) 步骤。
+//   - List / Set：    按下标 i 对齐 priorSlice[i] 与 cfgSlice[i]，追加 Index(i) 步骤；
+//   - 整块或单元素为合法 unknown 时直接原位返回 unknown。
 func composeNestedBlockValue(bt *tfjson.SchemaBlockType, rawPrior, rawCfg any,
 	patterns [][]recomputeStep, fieldPath []recomputeStep) any {
 
+	if specialvalue.IsUnknown(rawCfg) {
+		return specialvalue.NewUnknown()
+	}
 	switch bt.NestingMode {
 	case tfjson.SchemaNestingModeSingle, tfjson.SchemaNestingModeGroup:
 		cfgMap, _ := rawCfg.(map[string]any)
@@ -349,6 +371,10 @@ func composeNestedBlockValue(bt *tfjson.SchemaBlockType, rawPrior, rawCfg any,
 		priorOuter, _ := rawPrior.(map[string]any)
 		out := make(map[string]any, len(cfgOuter))
 		for k, item := range cfgOuter {
+			if specialvalue.IsUnknown(item) {
+				out[k] = specialvalue.NewUnknown()
+				continue
+			}
 			cfgItem, _ := item.(map[string]any)
 			var priorItem map[string]any
 			if priorOuter != nil {
@@ -363,6 +389,10 @@ func composeNestedBlockValue(bt *tfjson.SchemaBlockType, rawPrior, rawCfg any,
 		priorSlice, _ := rawPrior.([]any)
 		out := make([]any, len(cfgSlice))
 		for i, item := range cfgSlice {
+			if specialvalue.IsUnknown(item) {
+				out[i] = specialvalue.NewUnknown()
+				continue
+			}
 			cfgItem, _ := item.(map[string]any)
 			var priorItem map[string]any
 			if i < len(priorSlice) {
@@ -377,10 +407,10 @@ func composeNestedBlockValue(bt *tfjson.SchemaBlockType, rawPrior, rawCfg any,
 
 // composeAttributeValue 按 Schema 属性的 4 类规则合成单个叶子属性的值：
 //  1. 纯 computed（computed=true, required=false, optional=false，如 bk_host_id）：
-//     创建时（priorState==nil）置 nil；更新时沿用 priorState[name]。
+//     创建时（priorState==nil）置 unknown；更新时沿用 priorState[name]。
 //  2. optional + computed（optional=true, computed=true，如 bk_module_id）：
-//     - config 显式传了非 nil 值 -> 取 config[name]；
-//     - config 未传或为 nil：创建时置 nil；更新时若命中 recompute 则显式置 nil 触发重算，否则沿用 priorState[name]。
+//     - config 显式传了非 nil 值（含合法 unknown） -> 取 config[name]；
+//     - config 未传或为 nil：创建时置 unknown；更新时若命中 recompute 则置 unknown 触发重算，否则沿用 priorState[name]。
 //  3. required 或纯 optional（computed=false，如 bk_biz_id、operator）：
 //     取 config[name]（未传则为 nil）。
 func composeAttributeValue(name string, fieldPath []recomputeStep, attr *tfjson.SchemaAttribute,
@@ -388,7 +418,7 @@ func composeAttributeValue(name string, fieldPath []recomputeStep, attr *tfjson.
 
 	if pluginschema.IsComputedOnly(attr) {
 		if priorState == nil {
-			return nil
+			return specialvalue.NewUnknown()
 		}
 		return priorState[name]
 	}
@@ -398,10 +428,10 @@ func composeAttributeValue(name string, fieldPath []recomputeStep, attr *tfjson.
 			return val
 		}
 		if priorState == nil {
-			return nil
+			return specialvalue.NewUnknown()
 		}
 		if shouldRecomputePath(fieldPath, patterns) {
-			return nil
+			return specialvalue.NewUnknown()
 		}
 		return priorState[name]
 	}

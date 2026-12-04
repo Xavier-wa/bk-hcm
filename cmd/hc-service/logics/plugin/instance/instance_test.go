@@ -34,10 +34,12 @@ import (
 	dataplugin "hcm/pkg/api/data-service/plugin"
 	hcplugin "hcm/pkg/api/hc-service/plugin"
 	dataservice "hcm/pkg/client/data-service"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
 	tableplugin "hcm/pkg/dal/table/plugin"
 	tabletypes "hcm/pkg/dal/table/types"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/kit"
 	restcli "hcm/pkg/rest/client"
 
@@ -1139,6 +1141,13 @@ func TestMergeAndValidateProviderConfig(t *testing.T) {
 			providerConfig: map[string]any{"region": "ap-shanghai"},
 			wantErrSubstr:  "provider schema block is nil",
 		},
+		{
+			name:           "reject unknown special value in provider_config",
+			block:          block,
+			baseProps:      newBaseProps(),
+			providerConfig: map[string]any{"region": specialvalue.NewUnknown()},
+			wantErrSubstr:  `property "region" expects string value`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1182,6 +1191,60 @@ func TestMergeAndValidateProviderConfig(t *testing.T) {
 				if !reflect.DeepEqual(baseAfter, baseSnapshot) {
 					t.Fatalf("baseProps was mutated:\nbefore: %#v\n after: %#v", baseSnapshot, baseAfter)
 				}
+			}
+		})
+	}
+}
+
+func TestProviderMapAndDynamicRejectSpecialValues(t *testing.T) {
+	block := &tfjson.SchemaBlock{
+		Attributes: map[string]*tfjson.SchemaAttribute{
+			"endpoints":     {AttributeType: cty.Map(cty.String), Optional: true},
+			"extra_dynamic": {AttributeType: cty.DynamicPseudoType, Optional: true},
+			"dynamic_list":  {AttributeType: cty.List(cty.DynamicPseudoType), Optional: true},
+			"dynamic_map":   {AttributeType: cty.Map(cty.DynamicPseudoType), Optional: true},
+		},
+	}
+	unk := specialvalue.NewUnknown()
+	bad := map[string]any{constant.IaCSpecialValueKey: "bad"}
+	extra := map[string]any{constant.IaCSpecialValueKey: constant.IaCSpecialValueUnknown, "env": "prod"}
+
+	validProps := map[string]any{
+		"endpoints":     map[string]any{"sts": "https://sts.example.com"},
+		"extra_dynamic": map[string]any{"k": "v"},
+		"dynamic_list":  []any{"a", map[string]any{"b": 1}},
+		"dynamic_map":   map[string]any{"m": map[string]any{"n": "v"}},
+	}
+	if _, _, err := splitAndValidateProperties(block, validProps); err != nil {
+		t.Fatalf("expected valid props to pass, got: %v", err)
+	}
+
+	rejectCases := []struct {
+		name   string
+		props  map[string]any
+		substr string
+	}{
+		{name: "endpoints unknown", props: map[string]any{"endpoints": unk}, substr: "must not contain unknown"},
+		{name: "endpoints bad", props: map[string]any{"endpoints": bad}, substr: "invalid special value"},
+		{name: "endpoints extra", props: map[string]any{"endpoints": extra}, substr: "invalid special value"},
+		{name: "dynamic unknown", props: map[string]any{"extra_dynamic": unk}, substr: "must not contain unknown"},
+		{name: "dynamic bad", props: map[string]any{"extra_dynamic": bad}, substr: "invalid special value"},
+		{name: "dynamic_list unknown", props: map[string]any{"dynamic_list": []any{unk}},
+			substr: "must not contain unknown"},
+		{name: "dynamic_map unknown", props: map[string]any{"dynamic_map": map[string]any{"k": unk}},
+			substr: "must not contain unknown"},
+		{name: "dynamic_map bad", props: map[string]any{"dynamic_map": bad}, substr: "invalid special value"},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := splitAndValidateProperties(block, tc.props); err == nil ||
+				errf.Error(err).Code != errf.InvalidParameter || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("splitAndValidateProperties expected %q, got: %v", tc.substr, err)
+			}
+			if _, err := MergeAndValidateProviderConfig(block, validProps, tc.props); err == nil ||
+				errf.Error(err).Code != errf.InvalidParameter || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("MergeAndValidateProviderConfig expected %q, got: %v", tc.substr, err)
 			}
 		})
 	}

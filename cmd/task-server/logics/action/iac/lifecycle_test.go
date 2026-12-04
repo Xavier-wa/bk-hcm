@@ -24,6 +24,7 @@ import (
 
 	taskserver "hcm/pkg/api/task-server"
 	"hcm/pkg/iac/iacstate"
+	"hcm/pkg/iac/specialvalue"
 	"hcm/pkg/iacparser"
 	cvt "hcm/pkg/tools/converter"
 
@@ -134,7 +135,7 @@ type replaceTriggeredCase struct {
 }
 
 func makeUpstreamPlan(blockID string, priorState, plannedState map[string]any,
-	unknownPaths, triggeredBy []string, hasDiff *bool) map[string]*UpstreamPlanInfo {
+	triggeredBy []string, hasDiff *bool) map[string]*UpstreamPlanInfo {
 
 	var prior *iacstate.StateObject
 	if priorState != nil {
@@ -146,7 +147,6 @@ func makeUpstreamPlan(blockID string, priorState, plannedState map[string]any,
 			Result: &taskserver.PlanTaskResult{
 				BlockID:      blockID,
 				PlannedState: plannedState,
-				UnknownPaths: unknownPaths,
 				TriggeredBy:  triggeredBy,
 				HasDiff:      hasDiff,
 			},
@@ -160,42 +160,58 @@ func replaceTriggeredCases() []replaceTriggeredCase {
 			name: "attribute value changed",
 			refs: []string{"tencentcloud_security_group.sg.id"},
 			upstream: makeUpstreamPlan("tencentcloud_security_group.sg", map[string]any{"id": "sg-1"},
-				map[string]any{"id": "sg-2"}, nil, nil, nil),
+				map[string]any{"id": "sg-2"}, nil, nil),
 			wantHits: []string{"tencentcloud_security_group.sg.id"},
 		},
 		{
-			name: "attribute in unknown_paths",
+			name: "exact unknown in PlannedState",
 			refs: []string{"module.net.tencentcloud_subnet.sub[0].id"},
 			upstream: makeUpstreamPlan("module.net.tencentcloud_subnet.sub[0]", map[string]any{"id": "sub-1"},
-				map[string]any{"id": nil}, []string{"id"}, nil, nil),
+				map[string]any{"id": specialvalue.NewUnknown()}, nil, nil),
 			wantHits: []string{"module.net.tencentcloud_subnet.sub[0].id"},
+		},
+		{
+			name: "ancestor unknown in PlannedState",
+			refs: []string{"tencentcloud_security_group.sg.tags.env"},
+			upstream: makeUpstreamPlan("tencentcloud_security_group.sg",
+				map[string]any{"tags": map[string]any{"env": "prod"}},
+				map[string]any{"tags": specialvalue.NewUnknown()}, nil, nil),
+			wantHits: []string{"tencentcloud_security_group.sg.tags.env"},
+		},
+		{
+			name: "descendant unknown in PlannedState",
+			refs: []string{"tencentcloud_security_group.sg.ingress"},
+			upstream: makeUpstreamPlan("tencentcloud_security_group.sg",
+				map[string]any{"ingress": []any{map[string]any{"port": 80}}},
+				map[string]any{"ingress": []any{map[string]any{"port": specialvalue.NewUnknown()}}}, nil, nil),
+			wantHits: []string{"tencentcloud_security_group.sg.ingress"},
 		},
 		{
 			name: "for_each string key whole instance HasDiff true",
 			refs: []string{`tencentcloud_subnet.sub["gz"]`},
 			upstream: makeUpstreamPlan(`tencentcloud_subnet.sub["gz"]`, map[string]any{"cidr": "10.0.0.0/24"},
-				map[string]any{"cidr": "10.0.1.0/24"}, nil, nil, cvt.ValToPtr(true)),
+				map[string]any{"cidr": "10.0.1.0/24"}, nil, cvt.ValToPtr(true)),
 			wantHits: []string{`tencentcloud_subnet.sub["gz"]`},
 		},
 		{
 			name: "cascade trigger via upstream TriggeredBy",
 			refs: []string{"tencentcloud_security_group.sg.id"},
 			upstream: makeUpstreamPlan("tencentcloud_security_group.sg", map[string]any{"id": "sg-1"},
-				map[string]any{"id": "sg-1"}, nil, []string{"tencentcloud_vpc.main.id"}, nil),
+				map[string]any{"id": "sg-1"}, []string{"tencentcloud_vpc.main.id"}, nil),
 			wantHits: []string{"tencentcloud_security_group.sg.id"},
 		},
 		{
 			name: "both null and not unknown does not false-trigger",
 			refs: []string{"tencentcloud_security_group.sg.memo"},
 			upstream: makeUpstreamPlan("tencentcloud_security_group.sg", map[string]any{"memo": nil},
-				map[string]any{"memo": nil}, nil, nil, nil),
+				map[string]any{"memo": nil}, nil, nil),
 			wantHits: []string{},
 		},
 		{
 			name: "numeric normalization int vs float64 equal does not trigger",
 			refs: []string{"tencentcloud_security_group.sg.port"},
 			upstream: makeUpstreamPlan("tencentcloud_security_group.sg", map[string]any{"port": int64(80)},
-				map[string]any{"port": float64(80)}, nil, nil, nil),
+				map[string]any{"port": float64(80)}, nil, nil),
 			wantHits: []string{},
 		},
 		{
@@ -229,4 +245,44 @@ func TestEvalReplaceTriggeredByAllConditions(t *testing.T) {
 			assert.Equal(t, tc.wantHits, got)
 		})
 	}
+}
+
+func TestApplyIgnoreChangesUnknownParentContainer(t *testing.T) {
+	prior := &iacstate.StateObject{
+		State: map[string]any{
+			"description": "old-desc",
+			"tags":        map[string]any{"env": "prod", "owner": "alice"},
+		},
+	}
+
+	// Sub-path under wholly unknown parent skips cleanly without corrupting unknown marker
+	subGot, err := applyIgnoreChanges(prior, &iacparser.Lifecycle{
+		IgnoreChanges: []string{"tags.env", "tags.extra"},
+	}, map[string]any{"description": "new-desc", "tags": specialvalue.NewUnknown()})
+	require.NoError(t, err)
+	assert.True(t, specialvalue.IsUnknown(subGot["tags"]))
+	assert.Equal(t, specialvalue.NewUnknown(), subGot["tags"])
+
+	// Whole block path still restores prior tags
+	wholeGot, err := applyIgnoreChanges(prior, &iacparser.Lifecycle{
+		IgnoreChanges: []string{"tags"},
+	}, map[string]any{"description": "new-desc", "tags": specialvalue.NewUnknown()})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"env": "prod", "owner": "alice"}, wholeGot["tags"])
+
+	// "all" still restores entire prior state
+	allGot, err := applyIgnoreChanges(prior, &iacparser.Lifecycle{
+		IgnoreChanges: []string{"all"},
+	}, map[string]any{"description": "new-desc", "tags": specialvalue.NewUnknown()})
+	require.NoError(t, err)
+	assert.Equal(t, prior.State, allGot)
+}
+
+func TestDeepEqualJSONWithUnknown(t *testing.T) {
+	assert.False(t, deepEqualJSON(specialvalue.NewUnknown(), specialvalue.NewUnknown()))
+	assert.False(t, deepEqualJSON(map[string]any{"id": specialvalue.NewUnknown()},
+		map[string]any{"id": specialvalue.NewUnknown()}))
+	assert.False(t, deepEqualJSON(map[string]any{"id": "sg-1"}, map[string]any{"id": specialvalue.NewUnknown()}))
+	assert.True(t, deepEqualJSON(map[string]any{"id": "sg-1", "port": int64(80)},
+		map[string]any{"id": "sg-1", "port": float64(80)}))
 }

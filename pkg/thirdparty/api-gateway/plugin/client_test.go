@@ -32,6 +32,7 @@ import (
 	"testing"
 
 	"hcm/pkg/cc"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/kit"
 	cvt "hcm/pkg/tools/converter"
@@ -415,4 +416,52 @@ func TestClient_PlanValidateReadAndList(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, listData.Items, 1)
 	assert.Equal(t, "1", listData.NextPageToken)
+}
+
+func TestSouthboundSpecialValueBoundaryAndReExport(t *testing.T) {
+	u := NewUnknown()
+	assert.Equal(t, "__hcm_special__", constant.IaCSpecialValueKey)
+	assert.Equal(t, "unknown", constant.IaCSpecialValueUnknown)
+	assert.True(t, IsUnknown(u))
+	assert.True(t, ContainsUnknown(map[string]any{"x": u}))
+
+	unk := map[string]any{"sg_id": NewUnknown()}
+	bad := map[string]any{"sg_id": map[string]any{constant.IaCSpecialValueKey: "foo"}}
+	clean := map[string]any{"id": "1"}
+
+	assert.NoError(t, (&ApplyReq{TypeName: "t", LaunchConfig: "c", ProposedState: unk}).Validate())
+	assert.Error(t, (&ApplyReq{TypeName: "t", LaunchConfig: "c", ProposedState: bad}).Validate())
+	assert.Error(t, (&ApplyReq{TypeName: "t", LaunchConfig: "c", PriorState: unk, ProposedState: clean}).Validate())
+
+	assert.NoError(t, (&PlanReq{TypeName: "t", LaunchConfig: "c", ProposedState: unk}).Validate())
+	assert.Error(t, (&PlanReq{TypeName: "t", LaunchConfig: "c", PriorState: unk, ProposedState: clean}).Validate())
+
+	assert.NoError(t, (&ValidateReq{TypeName: "t", LaunchConfig: "c", Config: unk}).Validate())
+	assert.Error(t, (&ValidateReq{TypeName: "t", LaunchConfig: "c", Config: bad}).Validate())
+
+	assert.Error(t, (&RefreshReq{TypeName: "t", LaunchConfig: "c", State: unk}).Validate())
+	assert.Error(t, (&ReadDataReq{TypeName: "t", LaunchConfig: "c", Config: unk}).Validate())
+	assert.Error(t, (&ListReq{TypeName: "t", LaunchConfig: "c", Limit: 10, Config: unk}).Validate())
+}
+
+func TestSouthboundResponseValidation(t *testing.T) {
+	unk := map[string]any{"sg_id": NewUnknown()}
+	bad := map[string]any{"sg_id": map[string]any{constant.IaCSpecialValueKey: "foo"}}
+	clean := map[string]any{"id": "1"}
+
+	assert.NoError(t, (*PlanData)(nil).ValidateResponse())
+	assert.NoError(t, (&PlanData{State: unk}).ValidateResponse())
+	assert.Error(t, (&PlanData{State: bad}).ValidateResponse())
+
+	assert.NoError(t, (*ApplyData)(nil).ValidateResponse())
+	assert.NoError(t, (&ApplyData{State: clean}).ValidateResponse())
+	assert.Error(t, (&ApplyData{State: unk}).ValidateResponse())
+
+	assert.NoError(t, (*StateData)(nil).ValidateResponse())
+	assert.NoError(t, (&StateData{State: clean}).ValidateResponse())
+	assert.Error(t, (&StateData{State: unk}).ValidateResponse())
+
+	assert.NoError(t, ValidateListResponse(nil))
+	assert.NoError(t, ValidateListResponse(&ListData{Items: []ListItem{{ImportID: "1", State: clean}}}))
+	assert.Error(t, ValidateListResponse(&ListData{Items: []ListItem{{ImportID: "1", State: unk}}}))
 }
