@@ -1,8 +1,8 @@
 ### 描述
 
 - 该接口提供版本：v9.9.9+。
-- 该接口所需权限：业务访问权限（`biz_access`）。
-- 该接口功能描述：按目录层级（`level`）与可选节点 ID（`node_ids`）投影查询已生效 Spec 版本的目录树节点元数据。查询自动跳过 `content` 大字段，结果统一按目录在前、文件在后、名称升序排列。
+- 该接口所需权限：业务访问权限。
+- 该接口功能描述：按层级查询已生效 Spec 版本的目录树节点。
 
 ### URL
 
@@ -59,6 +59,10 @@ POST /api/v1/iac/bizs/{bk_biz_id}/spec/{spec_id}/nodes/list
 | code | int32 | 状态码，0 表示成功 |
 | message | string | 错误信息 |
 | data | object | 响应数据 |
+
+**注意：**
+- 不返回文件正文 `content`。
+- 结果按目录在前、文件在后，同类型按名称升序排列。
 
 #### data.details[]
 
