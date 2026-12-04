@@ -1,8 +1,8 @@
 ### 描述
 
 - 该接口提供版本：v9.9.9+。
-- 该接口所需权限：业务访问权限（`biz_access`）。
-- 该接口功能描述：分页查询指定仓库下的 IaC Spec 版本元数据列表。当未显式指定 `status` 过滤条件时，默认仅返回 `status="uploaded"` 的已生效版本。
+- 该接口所需权限：业务访问权限。
+- 该接口功能描述：分页查询指定仓库下的 IaC Spec 版本列表。
 
 ### URL
 
@@ -21,6 +21,9 @@ POST /api/v1/iac/bizs/{bk_biz_id}/repository/{repository_id}/specs/list
 | --- | --- | --- | --- |
 | filter | object | 否 | 过滤条件表达式 |
 | page | object | 是 | 分页参数（`count`、`start`、`limit`、`sort`、`order`） |
+
+**注意：**
+- 未在 `filter` 中指定 `status` 时，默认仅返回 `status="uploaded"` 的版本。
 
 ### 调用示例
 
