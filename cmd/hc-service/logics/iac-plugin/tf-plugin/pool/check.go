@@ -118,7 +118,7 @@ func (p *PluginPool) closeUnhealthyLocked(unhealthy []*pluginProcess) {
 // rotateExpiredLocked 轮转超龄的已绑定进程：空闲直接关闭，忙碌标记为 drainRebuild。
 func (p *PluginPool) rotateExpiredLocked(now time.Time) {
 	for _, proc := range p.procs {
-		if proc.state != stateRunning || proc.providerInsKey == "" || proc.drain != drainNone {
+		if proc.state != stateRunning || proc.provInsKey == "" || proc.drain != drainNone {
 			continue
 		}
 		maxAge := p.maxProcessAge(proc.id)

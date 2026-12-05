@@ -68,7 +68,7 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 
 	for _, s := range specs {
 		proc := &pluginProcess{id: s.id, state: s.state, inflight: s.inflight, drain: s.drain,
-			providerInsKey: s.insKey, idleSince: baseTime.Add(s.idle), createdAt: baseTime.Add(s.created)}
+			provInsKey: s.insKey, idleSince: baseTime.Add(s.idle), createdAt: baseTime.Add(s.created)}
 		if s.key != "" {
 			insKey := s.insKey
 			if insKey == "" {
@@ -76,10 +76,10 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 			}
 			switch s.state {
 			case stateRunning:
-				proc.providerInsKey = insKey
-				proc.providerConfigKey = s.key
+				proc.provInsKey = insKey
+				proc.provCfgKey = s.key
 			case stateStarting, stateConfiguring:
-				proc.providerInsKey = ""
+				proc.provInsKey = ""
 				proc.prep = newPrepare(testNow.Add(s.prepLeft), AcquireRequest{
 					ProviderInsKey:    insKey,
 					ProviderConfigKey: s.key,
@@ -228,7 +228,7 @@ func TestTryAcquireLease(t *testing.T) {
 				require.NoError(t, err)
 				assert.Nil(t, lease)
 				require.NotNil(t, prep)
-				assert.Equal(t, req.ProviderConfigKey, prep.providerConfigKey)
+				assert.Equal(t, req.ProviderConfigKey, prep.provCfgKey)
 				assert.True(t, prep.deadline.After(testNow))
 			default:
 				assert.ErrorIs(t, err, ErrPoolBusy)
@@ -400,13 +400,13 @@ func TestReleaseFinishesDrain(t *testing.T) {
 	first.Release()
 	assert.Equal(t, 1, proc.inflight)
 	assert.Equal(t, drainUnbind, proc.drain)
-	assert.Equal(t, "A", proc.providerConfigKey)
+	assert.Equal(t, "A", proc.provCfgKey)
 
 	second.Release()
 	second.Release()
 	assert.Equal(t, 0, proc.inflight, "repeated release is ignored")
 	assert.Equal(t, drainNone, proc.drain)
-	assert.Empty(t, proc.providerConfigKey)
+	assert.Empty(t, proc.provCfgKey)
 	assert.True(t, proc.idle())
 	assert.False(t, proc.unbound())
 
@@ -475,12 +475,12 @@ func TestWaitPreparePublishesOnlyReadyConfig(t *testing.T) {
 	p := pickPool(t, 1, 1, procSpec{id: 1, state: stateConfiguring, key: "A", prepLeft: time.Minute})
 	proc := p.procs[1]
 	prep := proc.prep
-	require.Empty(t, proc.providerConfigKey)
+	require.Empty(t, proc.provCfgKey)
 
 	kt := kit.New()
 	p.finishConfigure(proc, nil, kt)
-	assert.Equal(t, testInsKey, proc.providerInsKey)
-	assert.Equal(t, "A", proc.providerConfigKey)
+	assert.Equal(t, testInsKey, proc.provInsKey)
+	assert.Equal(t, "A", proc.provCfgKey)
 	lease, err := p.waitPrepare(kt, prep)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
@@ -544,7 +544,7 @@ func TestRecycleIdleLockedKeepsUnboundMinimum(t *testing.T) {
 	p := pickPool(t, 2, 1, procSpec{id: 1, state: stateRunning}, procSpec{id: 2, state: stateRunning})
 	p.cfg.MinUnbindProcesses = 1
 	p.cfg.IdleReclaimTimeout = time.Minute
-	p.procs[2].providerInsKey = testInsKey
+	p.procs[2].provInsKey = testInsKey
 
 	p.recycleIdleLocked(testNow)
 

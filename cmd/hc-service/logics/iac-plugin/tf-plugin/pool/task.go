@@ -43,7 +43,7 @@ func (p *PluginPool) startCreateLocked(prep *prepare) {
 }
 
 func (p *PluginPool) startConfigureLocked(proc *pluginProcess, req AcquireRequest) {
-	proc.providerConfigKey = ""
+	proc.provCfgKey = ""
 	proc.state = stateConfiguring
 	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout), req)
 	p.wg.Add(1)
@@ -142,11 +142,11 @@ func (p *PluginPool) finishConfigure(proc *pluginProcess, err error, kt *kit.Kit
 		p.closeProcessLocked(proc)
 
 	default:
-		if proc.providerInsKey == "" {
-			proc.providerInsKey = proc.prep.providerInsKey
+		if proc.provInsKey == "" {
+			proc.provInsKey = proc.prep.provInsKey
 			proc.providerInsID = proc.prep.providerInsID
 		}
-		proc.providerConfigKey = proc.prep.providerConfigKey
+		proc.provCfgKey = proc.prep.provCfgKey
 		proc.state = stateRunning
 		proc.idleSince = p.now()
 		p.finishPrepareLocked(proc, nil)
@@ -160,7 +160,7 @@ func (p *PluginPool) closeProcessLocked(proc *pluginProcess) {
 		return
 	}
 	proc.state = stateClosing
-	proc.providerConfigKey = ""
+	proc.provCfgKey = ""
 
 	if proc.manager == nil {
 		p.finishClosedLocked(proc)

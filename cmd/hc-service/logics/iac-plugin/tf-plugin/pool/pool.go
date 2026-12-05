@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcm/pkg/kit"
@@ -52,6 +53,7 @@ type PluginPool struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeDone chan struct{}
+	snapshot  atomic.Pointer[PoolSnapshot]
 
 	poolLock sync.Mutex
 	procs    map[uint64]*pluginProcess
@@ -90,8 +92,10 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 		logs.Errorf("register plugin %s pool stats metrics failed, err: %v", p.pluginName, err)
 	}
 
-	p.wg.Add(1)
+	p.refreshSnapshot()
+	p.wg.Add(2)
 	go p.checkLoop()
+	go p.snapshotLoop()
 	return p, nil
 }
 
@@ -205,7 +209,7 @@ func (p *PluginPool) waitPrepare(kt *kit.Kit, prep *prepare) (*Lease, error) {
 		return nil, prep.err
 	}
 
-	return p.prepareFinish(prep.providerConfigKey)
+	return p.prepareFinish(prep.provCfgKey)
 }
 
 func (p *PluginPool) prepareFinish(configKey string) (*Lease, error) {
@@ -249,7 +253,7 @@ func (p *PluginPool) release(l *Lease) {
 		logs.Infof("plugin %s process %d drained, cleared config for instance %s", p.pluginName, proc.id,
 			proc.providerInsID)
 		proc.drain = drainNone
-		proc.providerConfigKey = ""
+		proc.provCfgKey = ""
 	case drainRebuild:
 		p.closeProcessLocked(proc)
 		return
@@ -300,6 +304,7 @@ func (p *PluginPool) beginClose() <-chan struct{} {
 	}
 	p.closed = true
 	p.closeDone = make(chan struct{})
+	p.snapshot.Store(&PoolSnapshot{})
 	logs.Infof("plugin %s process pool is closing", p.pluginName)
 	if p.cancel != nil {
 		p.cancel()

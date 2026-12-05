@@ -45,23 +45,23 @@ const (
 
 // prepare signals completion of a process start/configure operation.
 type prepare struct {
-	done              chan struct{}
-	err               error
-	deadline          time.Time
-	providerInsKey    string
-	providerInsID     string
-	providerConfigKey string
-	providerConfig    map[string]any
+	done           chan struct{}
+	err            error
+	deadline       time.Time
+	provInsKey     string
+	providerInsID  string
+	provCfgKey     string
+	providerConfig map[string]any
 }
 
 func newPrepare(deadline time.Time, req AcquireRequest) *prepare {
 	return &prepare{
-		done:              make(chan struct{}),
-		deadline:          deadline,
-		providerInsKey:    req.ProviderInsKey,
-		providerInsID:     req.ProviderInsID,
-		providerConfigKey: req.ProviderConfigKey,
-		providerConfig:    req.Config,
+		done:           make(chan struct{}),
+		deadline:       deadline,
+		provInsKey:     req.ProviderInsKey,
+		providerInsID:  req.ProviderInsID,
+		provCfgKey:     req.ProviderConfigKey,
+		providerConfig: req.Config,
 	}
 }
 
@@ -70,9 +70,9 @@ type pluginProcess struct {
 	id    uint64
 	state procState
 	// 绑定实例在首次配置成功后写入，即使清空当前配置也不变。实例 ID 只用于排查。
-	providerInsKey    string
-	providerInsID     string
-	providerConfigKey string
+	provInsKey    string
+	providerInsID string
+	provCfgKey    string
 
 	inflight  int
 	drain     drainMode
@@ -85,7 +85,7 @@ type pluginProcess struct {
 
 func (proc *pluginProcess) Reusable(configKey string, maxLeases int) bool {
 	return proc.state == stateRunning && proc.drain == drainNone && proc.inflight < maxLeases &&
-		proc.providerConfigKey == configKey
+		proc.provCfgKey == configKey
 }
 
 func (proc *pluginProcess) idle() bool {
@@ -93,7 +93,7 @@ func (proc *pluginProcess) idle() bool {
 }
 
 func (proc *pluginProcess) unbound() bool {
-	return proc.providerInsKey == "" && proc.prep == nil && proc.drain == drainNone &&
+	return proc.provInsKey == "" && proc.prep == nil && proc.drain == drainNone &&
 		(proc.state == stateStarting || proc.state == stateRunning)
 }
 

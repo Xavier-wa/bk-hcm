@@ -55,7 +55,7 @@ func (p *PluginPool) pickReusePreparing(now time.Time, configKey string) *plugin
 	var best *pluginProcess
 	for _, proc := range p.procs {
 		prep := proc.prep
-		if prep == nil || prep.providerConfigKey != configKey || !now.Before(prep.deadline) {
+		if prep == nil || prep.provCfgKey != configKey || !now.Before(prep.deadline) {
 			continue
 		}
 		if best == nil || proc.id < best.id {
@@ -75,7 +75,7 @@ func (p *PluginPool) pickConfigCandidate(insKey string) *pluginProcess {
 			}
 			continue
 		}
-		if !proc.idle() || (proc.providerInsKey != insKey && !proc.unbound()) {
+		if !proc.idle() || (proc.provInsKey != insKey && !proc.unbound()) {
 			continue
 		}
 		if ready == nil || betterIdle(proc, ready) {
@@ -90,8 +90,8 @@ func (p *PluginPool) pickConfigCandidate(insKey string) *pluginProcess {
 
 // betterIdle 优先选已绑定的候选；其他实例已在选候选时排除。
 func betterIdle(a, b *pluginProcess) bool {
-	aBound := a.providerInsKey != ""
-	bBound := b.providerInsKey != ""
+	aBound := a.provInsKey != ""
+	bBound := b.provInsKey != ""
 	if aBound && !bBound {
 		return true
 	}
@@ -113,7 +113,7 @@ func compareIdle(a, b *pluginProcess) int {
 func (p *PluginPool) pickReplace(now time.Time, insKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if !proc.idle() || proc.providerInsKey == "" || proc.providerInsKey == insKey {
+		if !proc.idle() || proc.provInsKey == "" || proc.provInsKey == insKey {
 			continue
 		}
 		if now.Sub(proc.createdAt) < p.cfg.MinProcessAge {
@@ -135,7 +135,7 @@ func (p *PluginPool) newLeaseLocked(proc *pluginProcess) *Lease {
 func (p *PluginPool) triggerDrainLocked(insKey string) {
 	proc := p.pickDrain(p.now())
 	if proc != nil {
-		if proc.providerInsKey == insKey {
+		if proc.provInsKey == insKey {
 			proc.drain = drainUnbind
 		} else {
 			proc.drain = drainRebuild
