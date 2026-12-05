@@ -268,6 +268,11 @@ func (p *PluginPool) Close(ctx context.Context) error {
 	select {
 	case <-done:
 		p.poolLock.Lock()
+		for id, proc := range p.procs {
+			if proc.exited() {
+				delete(p.procs, id)
+			}
+		}
 		remaining := len(p.procs)
 		p.poolLock.Unlock()
 		if remaining > 0 {
@@ -278,6 +283,12 @@ func (p *PluginPool) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (p *PluginPool) isClosed() bool {
+	p.poolLock.Lock()
+	defer p.poolLock.Unlock()
+	return p.closed
 }
 
 func (p *PluginPool) beginClose() <-chan struct{} {

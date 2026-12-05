@@ -50,6 +50,7 @@ type iacPluginManager struct {
 	ready atomic.Bool
 
 	iacMutex     *lock.EtcdMutex
+	schemaMgr    *pluginschema.SchemaManager
 	tfRegister   *register.Service
 	httpPlugin   *httpplugin.Service
 	poolRegistry *pool.PluginRegistry
@@ -125,6 +126,7 @@ func (s *Service) initIaCPlugin() error {
 	s.iacPlugin = &iacPluginManager{
 		plugins:      entries,
 		iacMutex:     iacMutex,
+		schemaMgr:    schemaMgr,
 		tfRegister:   tfRegister,
 		httpPlugin:   httpPlugin,
 		poolRegistry: poolRegistry,
@@ -228,16 +230,22 @@ func (s *Service) StartPluginPools() {
 	}
 }
 
-// ClosePluginPools 关闭全部 tf 插件进程池，应在摘除流量之后调用。
-func (s *Service) ClosePluginPools() {
-	if s.iacPlugin.poolRegistry == nil {
+// CloseIaCPlugins 依次关闭全部 tf 插件进程池和共享 SchemaManager，应在摘除流量且 HTTP 排空后调用。
+func (s *Service) CloseIaCPlugins() {
+	if s.iacPlugin == nil {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), constant.TFPluginPoolCloseTimeout)
-	defer cancel()
-	if err := s.iacPlugin.poolRegistry.Close(ctx); err != nil {
-		logs.Errorf("close plugin pools failed, err: %v", err)
+	if s.iacPlugin.poolRegistry != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), constant.TFPluginPoolCloseTimeout)
+		defer cancel()
+		if err := s.iacPlugin.poolRegistry.Close(ctx); err != nil {
+			logs.Errorf("close plugin pools failed, err: %v", err)
+		}
+	}
+
+	if s.iacPlugin.schemaMgr != nil {
+		s.iacPlugin.schemaMgr.Close()
 	}
 }
 

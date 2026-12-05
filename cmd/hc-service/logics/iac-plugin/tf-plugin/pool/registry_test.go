@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
+	"hcm/cmd/hc-service/logics/tfruntime"
 	coreplugin "hcm/pkg/api/core/plugin"
 	dsset "hcm/pkg/client/data-service"
 	"hcm/pkg/criteria/enumor"
@@ -77,7 +78,7 @@ func TestEnabledPlugins(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := enabledPlugins(c.records)
+			got, err := collectEnabledPlugins(c.records)
 			require.NoError(t, err)
 			for _, name := range c.want {
 				assert.True(t, got[name], "%s should be enabled", name)
@@ -89,7 +90,7 @@ func TestEnabledPlugins(t *testing.T) {
 	}
 
 	// 版本号不合法时不做判断，调用方据此跳过本轮，而不是在不确定的数据上关池。
-	_, err := enabledPlugins([]coreplugin.IaCPlugin{tfRecord("a", "not-a-version", enabled)})
+	_, err := collectEnabledPlugins([]coreplugin.IaCPlugin{tfRecord("a", "not-a-version", enabled)})
 	assert.Error(t, err)
 }
 
@@ -198,4 +199,36 @@ func TestPluginPoolConfig(t *testing.T) {
 
 	assert.Equal(t, opts.Pool, opts.poolConfig("other"), "plugin without override uses the default")
 	assert.Equal(t, 4, opts.Pool.MaxProcesses, "default is not modified by overrides")
+}
+
+// TestPluginRegistrySyncDoesNotRecreateClosingPool 旧池未彻底关完前不会重建同名池，关完后才允许重建。
+func TestPluginRegistrySyncDoesNotRecreateClosingPool(t *testing.T) {
+	r := newTestPluginRegistry(t)
+	old := pickPool(t, 1, 1, procSpec{id: 1, state: stateRunning, key: "A"})
+	old.procs[1].manager = tfruntime.NewProcessManager("test", "", nil, "", "")
+	r.pools["tcloud"] = old
+
+	// 停用但旧池进程未确认退出：GetPool 立刻不可见，但旧池仍保留在表里占住同名槽位。
+	assert.Error(t, r.syncPools(kit.New(), map[string]bool{}))
+	_, err := r.GetPool("tcloud")
+	assert.ErrorIs(t, err, ErrPluginNotEnabled)
+	assert.Same(t, old, r.pools["tcloud"])
+
+	// 旧池未关完时重新启用，不得新建同名池。
+	assert.Error(t, r.syncPools(kit.New(), map[string]bool{"tcloud": true}))
+	assert.Same(t, old, r.pools["tcloud"])
+	_, err = r.GetPool("tcloud")
+	assert.ErrorIs(t, err, ErrPluginNotEnabled)
+
+	// 旧池残留进程退出后，关闭成功并移出旧池；下一轮即可重建。
+	old.poolLock.Lock()
+	delete(old.procs, 1)
+	old.poolLock.Unlock()
+	require.NoError(t, r.syncPools(kit.New(), map[string]bool{"tcloud": true}))
+	assert.NotContains(t, r.pools, "tcloud")
+
+	require.NoError(t, r.syncPools(kit.New(), map[string]bool{"tcloud": true}))
+	recreated, err := r.GetPool("tcloud")
+	require.NoError(t, err)
+	assert.NotSame(t, old, recreated)
 }

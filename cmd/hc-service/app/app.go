@@ -30,6 +30,7 @@ import (
 	adptmetric "hcm/pkg/adaptor/metric"
 	mocktcloud "hcm/pkg/adaptor/mock/tcloud"
 	"hcm/pkg/cc"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
 	"hcm/pkg/runtime/ctl"
@@ -54,17 +55,19 @@ func Run(opt *options.Option) error {
 	if err := hs.svc.RegisterPlugins(); err != nil {
 		return err
 	}
+	// 启动插件池
+	hs.svc.StartPluginPools()
 
 	if err := hs.register(); err != nil {
+		hs.svc.CloseIaCPlugins()
 		return err
 	}
 
 	hs.svc.SetPluginReady()
 	hs.svc.StartPluginTasks()
-	hs.svc.StartPluginPools()
 
 	shutdown.RegisterFirstShutdown(hs.finalizer)
-	shutdown.WaitShutdown(20, hs.svc.ClosePluginPools)
+	shutdown.WaitShutdown(20+int(constant.TFPluginPoolCloseTimeout.Seconds()), hs.svc.CloseIaCPlugins)
 	return nil
 }
 
