@@ -33,29 +33,19 @@ import (
 	"hcm/pkg/logs"
 )
 
-func (p *PluginPool) startCreateLocked(req *AcquireRequest) *pluginProcess {
+func (p *PluginPool) startCreateLocked(prep *prepare) {
 	p.procSeq++
-	proc := &pluginProcess{id: p.procSeq, state: stateStarting}
+	proc := &pluginProcess{id: p.procSeq, state: stateStarting, prep: prep, createdAt: p.now()}
 	p.procs[proc.id] = proc
-	if req != nil {
-		proc.providerInsKey = req.ProviderInsKey
-		proc.providerInsID = req.ProviderInsID
-		proc.prep = newPrepare(p.now().Add(p.cfg.StartTimeout+p.cfg.ConfigureTimeout), req.ProviderConfigKey, req.Config)
-	}
 
 	p.wg.Add(1)
 	go p.runCreate(proc)
-	return proc
 }
 
 func (p *PluginPool) startConfigureLocked(proc *pluginProcess, req AcquireRequest) {
-	if proc.providerInsKey == "" {
-		proc.providerInsKey = req.ProviderInsKey
-		proc.providerInsID = req.ProviderInsID
-	}
 	proc.providerConfigKey = ""
 	proc.state = stateConfiguring
-	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout), req.ProviderConfigKey, req.Config)
+	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout), req)
 	p.wg.Add(1)
 	go p.runConfigure(proc, proc.exec, proc.prep.providerConfig)
 }
@@ -68,10 +58,6 @@ func (p *PluginPool) finishPrepareLocked(proc *pluginProcess, err error) {
 	proc.prep.providerConfig = nil
 	close(proc.prep.done)
 	proc.prep = nil
-}
-
-func (p *PluginPool) unavailableError(stage string, err error) error {
-	return fmt.Errorf("%w: %s plugin %s process failed: %w", ErrPoolBusy, stage, p.pluginName, err)
 }
 
 func (p *PluginPool) runCreate(proc *pluginProcess) {
@@ -107,7 +93,8 @@ func (p *PluginPool) finishCreate(proc *pluginProcess, manager *tfruntime.Proces
 	switch {
 	case err != nil:
 		logs.Errorf("start plugin %s process %d failed, err: %v, rid: %s", p.pluginName, proc.id, err, kt.Rid)
-		p.finishPrepareLocked(proc, p.unavailableError("start", err))
+		p.finishPrepareLocked(proc, fmt.Errorf("%w: start plugin %s process failed: %w", ErrPrepareFailed,
+			p.pluginName, err))
 		delete(p.procs, proc.id)
 
 	case p.closed:
@@ -148,35 +135,35 @@ func (p *PluginPool) finishConfigure(proc *pluginProcess, err error, kt *kit.Kit
 		p.finishPrepareLocked(proc, ErrPoolClosed)
 		p.closeProcessLocked(proc)
 
-	case err == nil:
+	case err != nil:
+		logs.Errorf("configure plugin %s process %d failed, err: %v, instance: %s, rid: %s", p.pluginName,
+			proc.id, err, proc.prep.providerInsID, kt.Rid)
+		p.finishPrepareLocked(proc, fmt.Errorf("configure plugin %s failed: %w", p.pluginName, err))
+		p.closeProcessLocked(proc)
+
+	default:
+		if proc.providerInsKey == "" {
+			proc.providerInsKey = proc.prep.providerInsKey
+			proc.providerInsID = proc.prep.providerInsID
+		}
 		proc.providerConfigKey = proc.prep.providerConfigKey
 		proc.state = stateRunning
 		proc.idleSince = p.now()
 		p.finishPrepareLocked(proc, nil)
 		logs.Infof("plugin %s process %d configured, instance: %s, rid: %s", p.pluginName, proc.id,
 			proc.providerInsID, kt.Rid)
-
-	case isBusinessError(err):
-		logs.Errorf("configure plugin %s rejected, err: %v, instance: %s, process: %d, rid: %s", p.pluginName,
-			err, proc.providerInsID, proc.id, kt.Rid)
-		p.finishPrepareLocked(proc, fmt.Errorf("configure plugin %s failed: %w", p.pluginName, err))
-		proc.state = stateRunning
-		proc.idleSince = p.now()
-
-	default:
-		logs.Errorf("configure plugin %s process %d failed, err: %v, rid: %s", p.pluginName, proc.id, err, kt.Rid)
-		p.finishPrepareLocked(proc, p.unavailableError("configure", err))
-		p.closeProcessLocked(proc)
 	}
 }
 
 func (p *PluginPool) closeProcessLocked(proc *pluginProcess) {
+	if proc.state == stateClosing {
+		return
+	}
 	proc.state = stateClosing
 	proc.providerConfigKey = ""
-	proc.draining = false
 
 	if proc.manager == nil {
-		delete(p.procs, proc.id)
+		p.finishClosedLocked(proc)
 		return
 	}
 
@@ -187,19 +174,44 @@ func (p *PluginPool) closeProcessLocked(proc *pluginProcess) {
 func (p *PluginPool) runClose(proc *pluginProcess) {
 	defer p.wg.Done()
 
+	kt := kit.New()
 	err := proc.manager.Close()
-	exited := err == nil || proc.manager.Exited()
+	if !proc.exited() {
+		logs.Warnf("close plugin process did not confirm exit, err: %v, plugin: %s, process: %d, rid: %s",
+			err, p.pluginName, proc.id, kt.Rid)
+		return
+	}
 
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
-	if !exited {
-		logs.Errorf("close plugin %s process %d failed, err: %v", p.pluginName, proc.id, err)
-		return
+	if p.finishClosedLocked(proc) {
+		logs.Infof("close plugin process success, plugin: %s, process: %d, rid: %s", p.pluginName, proc.id, kt.Rid)
 	}
+}
 
-	logs.Infof("plugin %s process %d closed", p.pluginName, proc.id)
+func (p *PluginPool) finishClosedLocked(proc *pluginProcess) bool {
+	if p.procs[proc.id] != proc {
+		return false
+	}
 	delete(p.procs, proc.id)
+
+	if p.closed {
+		p.finishPrepareLocked(proc, ErrPoolClosed)
+		return true
+	}
+	// 关闭进程后重建
+	if proc.state == stateClosing && (proc.prep != nil || proc.drain == drainRebuild) {
+		p.startCreateLocked(proc.prep)
+		proc.prep = nil
+		return true
+	}
+	// 准备期间意外退出，通知请求
+	if proc.prep != nil {
+		p.finishPrepareLocked(proc, fmt.Errorf("%w: plugin %s process exited while preparing", ErrPrepareFailed,
+			p.pluginName))
+	}
+	return true
 }
 
 func (p *PluginPool) taskKit(timeout time.Duration) (*kit.Kit, context.CancelFunc) {
@@ -207,8 +219,4 @@ func (p *PluginPool) taskKit(timeout time.Duration) (*kit.Kit, context.CancelFun
 	ctx, cancel := context.WithTimeout(p.ctx, timeout)
 	kt.Ctx = context.WithValue(ctx, constant.RidKey, kt.Rid)
 	return kt, cancel
-}
-
-func isBusinessError(err error) bool {
-	return errors.Is(err, executor.ErrDiagnostic) || errors.Is(err, executor.ErrInvalidConfig)
 }

@@ -256,18 +256,33 @@ func (r *PluginRegistry) syncPools(kt *kit.Kit, enabled map[string]bool) error {
 		return nil
 	}
 
-	closeCtx, cancel := context.WithTimeout(r.ctx, constant.TFPluginRemovedPoolCloseTimeout)
+	closeCtx, cancel := context.WithTimeout(r.ctx, constant.TFPluginPoolCloseTimeout)
 	defer cancel()
 	return closePools(closeCtx, toClose)
 }
 
 func closePools(ctx context.Context, pools map[string]*PluginPool) error {
-	var errs []error
-	for name, p := range pools {
-		if err := p.Close(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close pool of plugin %s: %w", name, err))
-		}
+	if len(pools) == 0 {
+		return nil
 	}
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for name, p := range pools {
+		wg.Add(1)
+		go func(name string, p *PluginPool) {
+			defer wg.Done()
+			if err := p.Close(ctx); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("close pool of plugin %s: %w", name, err))
+				mu.Unlock()
+			}
+		}(name, p)
+	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

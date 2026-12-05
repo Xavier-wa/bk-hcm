@@ -85,8 +85,6 @@ const (
 	// DefaultTFPluginPoolSyncSeconds 同步已启用插件并建池/关池的默认周期（秒）
 	DefaultTFPluginPoolSyncSeconds = 5
 
-	// TFPluginRemovedPoolCloseTimeout 关闭已停用插件进程池的最长等待时间
-	TFPluginRemovedPoolCloseTimeout = time.Minute
-	// TFPluginPoolShutdownTimeout 服务退出时关闭全部进程池的最长等待时间
-	TFPluginPoolShutdownTimeout = 10 * time.Second
+	// TFPluginPoolCloseTimeout 关闭进程池的最长等待时间
+	TFPluginPoolCloseTimeout = 20 * time.Second
 )

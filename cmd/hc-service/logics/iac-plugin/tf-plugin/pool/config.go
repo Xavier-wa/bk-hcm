@@ -121,9 +121,9 @@ func (c PoolConfig) Override(o PoolOverride) PoolConfig {
 	return c
 }
 
-func (c PoolConfig) drainLimit() int {
-	if c.DrainRatio == 0 {
+func (c PoolConfig) drainLimit(occupied int) int {
+	if occupied == 0 || c.DrainRatio == 0 {
 		return 0
 	}
-	return max(1, c.MaxProcesses/2)
+	return max(1, int(float64(occupied)*c.DrainRatio))
 }

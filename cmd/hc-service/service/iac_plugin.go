@@ -235,7 +235,7 @@ func (s *Service) ClosePluginPools() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), constant.TFPluginPoolShutdownTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), constant.TFPluginPoolCloseTimeout)
 	defer cancel()
 	if err := s.iacPlugin.poolRegistry.Close(ctx); err != nil {
 		logs.Errorf("close plugin pools failed, err: %v", err)

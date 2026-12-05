@@ -35,21 +35,33 @@ const (
 	stateClosing     procState = "closing"
 )
 
+type drainMode uint8
+
+const (
+	drainNone drainMode = iota
+	drainUnbind
+	drainRebuild
+)
+
 // prepare signals completion of a process start/configure operation.
 type prepare struct {
 	done              chan struct{}
 	err               error
 	deadline          time.Time
+	providerInsKey    string
+	providerInsID     string
 	providerConfigKey string
 	providerConfig    map[string]any
 }
 
-func newPrepare(deadline time.Time, key string, providerConfig map[string]any) *prepare {
+func newPrepare(deadline time.Time, req AcquireRequest) *prepare {
 	return &prepare{
 		done:              make(chan struct{}),
 		deadline:          deadline,
-		providerConfigKey: key,
-		providerConfig:    providerConfig,
+		providerInsKey:    req.ProviderInsKey,
+		providerInsID:     req.ProviderInsID,
+		providerConfigKey: req.ProviderConfigKey,
+		providerConfig:    req.Config,
 	}
 }
 
@@ -57,29 +69,35 @@ func newPrepare(deadline time.Time, key string, providerConfig map[string]any) *
 type pluginProcess struct {
 	id    uint64
 	state procState
-	// 实例归属在首次认领时写入，即使清空当前配置也不变。实例 ID 只用于排查。
+	// 绑定实例在首次配置成功后写入，即使清空当前配置也不变。实例 ID 只用于排查。
 	providerInsKey    string
 	providerInsID     string
 	providerConfigKey string
 
 	inflight  int
-	draining  bool
+	drain     drainMode
 	prep      *prepare
+	createdAt time.Time
 	idleSince time.Time
 	manager   *tfruntime.ProcessManager
 	exec      executor.Executor
 }
 
 func (proc *pluginProcess) Reusable(configKey string, maxLeases int) bool {
-	return proc.state == stateRunning && !proc.draining && proc.inflight < maxLeases &&
+	return proc.state == stateRunning && proc.drain == drainNone && proc.inflight < maxLeases &&
 		proc.providerConfigKey == configKey
 }
 
 func (proc *pluginProcess) idle() bool {
-	return proc.state == stateRunning && proc.inflight == 0 && !proc.draining
+	return proc.state == stateRunning && proc.inflight == 0 && proc.drain == drainNone
 }
 
 func (proc *pluginProcess) unbound() bool {
-	return proc.providerInsKey == "" && proc.prep == nil && !proc.draining &&
+	return proc.providerInsKey == "" && proc.prep == nil && proc.drain == drainNone &&
 		(proc.state == stateStarting || proc.state == stateRunning)
+}
+
+func (proc *pluginProcess) exited() bool {
+	exec, ok := proc.exec.(*executor.PluginExecutor)
+	return ok && exec.Exited()
 }

@@ -32,8 +32,7 @@ func acquireMetricResult(err error) enumor.TFPluginAcquireMetricResult {
 		return enumor.TFPluginAcquireSuccess
 	case errors.Is(err, ErrWaitPrepareTimeout):
 		return enumor.TFPluginAcquireWaitTimeout
-	// Process failures may wrap ErrPoolBusy but do not count as pool saturation.
-	case err == ErrPoolBusy: //nolint:errorlint
+	case errors.Is(err, ErrPoolBusy):
 		return enumor.TFPluginAcquireBusy
 	default:
 		return enumor.TFPluginAcquireOther
@@ -55,7 +54,7 @@ func (p *PluginPool) stats() metrics.PluginPoolStats {
 	for _, proc := range p.procs {
 		s.Processes[string(proc.state)]++
 		s.InflightLeases += proc.inflight
-		if proc.draining {
+		if proc.drain != drainNone {
 			s.DrainingProcesses++
 		}
 	}

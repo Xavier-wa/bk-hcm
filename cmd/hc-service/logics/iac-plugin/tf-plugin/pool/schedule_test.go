@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"hcm/cmd/hc-service/logics/tfruntime/executor"
+	"hcm/cmd/hc-service/logics/tfruntime"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/kit"
@@ -47,9 +47,10 @@ type procSpec struct {
 	insKey   string
 	key      string // 空表示未配置
 	inflight int
-	draining bool
+	drain    drainMode
 	prepLeft time.Duration
 	idle     time.Duration
+	created  time.Duration
 }
 
 const testInsKey = "owner"
@@ -59,24 +60,30 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 
 	// 不经过 NewPluginPool，避免后台巡检修改手工构造的进程表。
 	p := &PluginPool{
-		cfg:   PoolConfig{MaxProcesses: maxProcs, MaxLeasesPerProcess: maxLeases},
+		cfg:   PoolConfig{MaxProcesses: maxProcs, MaxLeasesPerProcess: maxLeases, MinProcessAge: time.Minute},
 		now:   func() time.Time { return testNow },
 		ctx:   context.Background(),
 		procs: make(map[uint64]*pluginProcess),
 	}
 
 	for _, s := range specs {
-		proc := &pluginProcess{id: s.id, state: s.state, inflight: s.inflight, draining: s.draining,
-			providerInsKey: s.insKey, idleSince: baseTime.Add(s.idle)}
+		proc := &pluginProcess{id: s.id, state: s.state, inflight: s.inflight, drain: s.drain,
+			providerInsKey: s.insKey, idleSince: baseTime.Add(s.idle), createdAt: baseTime.Add(s.created)}
 		if s.key != "" {
-			if proc.providerInsKey == "" {
-				proc.providerInsKey = testInsKey
+			insKey := s.insKey
+			if insKey == "" {
+				insKey = testInsKey
 			}
 			switch s.state {
 			case stateRunning:
+				proc.providerInsKey = insKey
 				proc.providerConfigKey = s.key
 			case stateStarting, stateConfiguring:
-				proc.prep = newPrepare(testNow.Add(s.prepLeft), s.key, nil)
+				proc.providerInsKey = ""
+				proc.prep = newPrepare(testNow.Add(s.prepLeft), AcquireRequest{
+					ProviderInsKey:    insKey,
+					ProviderConfigKey: s.key,
+				})
 			}
 		}
 		p.procs[s.id] = proc
@@ -150,7 +157,7 @@ func TestTryAcquireLease(t *testing.T) {
 		{
 			name: "draining same key process is not delivered", maxProcs: 1, maxLeases: 3,
 			procs: []procSpec{
-				{id: 1, state: stateRunning, key: "A", inflight: 1, draining: true},
+				{id: 1, state: stateRunning, key: "A", inflight: 1, drain: drainUnbind},
 			},
 		},
 		{
@@ -232,7 +239,7 @@ func TestTryAcquireLease(t *testing.T) {
 	}
 }
 
-func TestPickIdleProcess(t *testing.T) {
+func TestPickConfigCandidate(t *testing.T) {
 	cases := []struct {
 		name     string
 		procs    []procSpec
@@ -263,19 +270,21 @@ func TestPickIdleProcess(t *testing.T) {
 			wantProc: 2,
 		},
 		{
-			name: "uses an unbound process instead of another instance's idle process",
+			name: "prefers ready unbound over starting and another instance's idle process",
 			procs: []procSpec{
 				{id: 1, state: stateRunning, key: "B", insKey: "other", idle: -time.Hour},
 				{id: 2, state: stateRunning},
+				{id: 3, state: stateStarting},
 			},
 			wantProc: 2,
 		},
 		{
-			name: "skips another instance and a starting process",
+			name: "claims a starting process instead of reconfiguring another instance",
 			procs: []procSpec{
 				{id: 1, state: stateRunning, key: "B", insKey: "other"},
 				{id: 2, state: stateStarting},
 			},
+			wantProc: 2,
 		},
 		{
 			name: "busy process with other config is not reconfigured",
@@ -288,7 +297,7 @@ func TestPickIdleProcess(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := pickPool(t, len(c.procs), 1, c.procs...)
-			proc := p.pickIdleLocked(testInsKey)
+			proc := p.pickConfigCandidate(testInsKey)
 			if c.wantProc == 0 {
 				assert.Nil(t, proc)
 				return
@@ -321,11 +330,14 @@ func TestPickDrain(t *testing.T) {
 			wantProc: 2,
 		},
 		{
-			name: "limited at half of max processes", maxProcs: 4,
+			name: "six occupied slots allow one drain, including closing rebuilds", maxProcs: 10,
 			procs: []procSpec{
-				{id: 1, state: stateRunning, key: "A", inflight: 5, draining: true},
-				{id: 2, state: stateRunning, key: "B", inflight: 2, draining: true},
+				{id: 1, state: stateClosing, drain: drainRebuild},
+				{id: 2, state: stateStarting},
 				{id: 3, state: stateRunning, key: "C", inflight: 9},
+				{id: 4, state: stateStarting},
+				{id: 5, state: stateClosing},
+				{id: 6, state: stateStarting},
 			},
 		},
 		{
@@ -336,12 +348,15 @@ func TestPickDrain(t *testing.T) {
 			wantProc: 1,
 		},
 		{
-			name: "skips draining and non running processes", maxProcs: 4,
+			name: "seven occupied slots allow a second drain, skipping young and unavailable processes", maxProcs: 10,
 			procs: []procSpec{
-				{id: 1, state: stateRunning, key: "A", inflight: 1, draining: true},
+				{id: 1, state: stateRunning, key: "A", inflight: 1, drain: drainUnbind},
 				{id: 2, state: stateConfiguring, key: "B", prepLeft: time.Minute},
 				{id: 3, state: stateClosing, inflight: 1},
-				{id: 4, state: stateRunning, key: "D", inflight: 7},
+				{id: 4, state: stateRunning, key: "D", insKey: "other", inflight: 7},
+				{id: 5, state: stateRunning, key: "E", inflight: 1, created: time.Hour},
+				{id: 6, state: stateStarting},
+				{id: 7, state: stateStarting},
 			},
 			wantProc: 4,
 		},
@@ -349,7 +364,7 @@ func TestPickDrain(t *testing.T) {
 			name: "no candidate", maxProcs: 2,
 			procs: []procSpec{
 				{id: 1, state: stateStarting, key: "A", prepLeft: time.Minute},
-				{id: 2, state: stateRunning, key: "B", insKey: "other", inflight: 1},
+				{id: 2, state: stateRunning, key: "B"},
 			},
 		},
 	}
@@ -361,7 +376,7 @@ func TestPickDrain(t *testing.T) {
 				p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
 			}
 
-			proc := p.pickDrainLocked(testInsKey)
+			proc := p.pickDrain(testNow)
 			if c.wantProc == 0 {
 				assert.Nil(t, proc)
 				return
@@ -372,30 +387,69 @@ func TestPickDrain(t *testing.T) {
 	}
 }
 
-// TestReleaseFinishesDrain 最后一个 lease 归还后清除配置，但保留实例归属。
+// TestReleaseFinishesDrain 最后一个 lease 归还后清除配置，但保留绑定实例。
 func TestReleaseFinishesDrain(t *testing.T) {
-	p := pickPool(t, 1, 3, procSpec{id: 1, state: stateRunning, key: "A", inflight: 2,
-		draining: true})
+	p := pickPool(t, 1, 3, procSpec{id: 1, state: stateRunning, key: "A", inflight: 2})
 	proc := p.procs[1]
+	p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
+	p.triggerDrainLocked(testInsKey)
 
 	first := &Lease{pool: p, procID: 1, acquiredAt: testNow}
 	second := &Lease{pool: p, procID: 1, acquiredAt: testNow}
 
 	first.Release()
 	assert.Equal(t, 1, proc.inflight)
-	assert.True(t, proc.draining)
+	assert.Equal(t, drainUnbind, proc.drain)
 	assert.Equal(t, "A", proc.providerConfigKey)
 
 	second.Release()
 	second.Release()
 	assert.Equal(t, 0, proc.inflight, "repeated release is ignored")
-	assert.False(t, proc.draining)
+	assert.Equal(t, drainNone, proc.drain)
 	assert.Empty(t, proc.providerConfigKey)
 	assert.True(t, proc.idle())
 	assert.False(t, proc.unbound())
 
-	assert.Same(t, proc, p.pickIdleLocked(testInsKey), "the owner can reconfigure the drained process")
-	assert.Nil(t, p.pickIdleLocked("other"), "another instance cannot reconfigure the drained process")
+	assert.Same(t, proc, p.pickConfigCandidate(testInsKey), "the owner can reconfigure the drained process")
+	assert.Nil(t, p.pickConfigCandidate("other"), "another instance cannot reconfigure the drained process")
+}
+
+func TestReleaseRebuildsAfterExit(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		name := "open pool replenishes"
+		if closed {
+			name = "closed pool does not replenish"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := pickPool(t, 1, 1, procSpec{id: 1, state: stateRunning, key: "A", inflight: 1})
+			p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
+			t.Cleanup(p.wg.Wait)
+			old := p.procs[1]
+			old.manager = tfruntime.NewProcessManager("test", "", nil, "", "")
+			p.triggerDrainLocked("other")
+			l := Lease{pool: p, procID: 1, acquiredAt: testNow}
+			l.Release()
+			p.wg.Wait()
+			assert.Same(t, old, p.procs[1], "the closing process still occupies the slot")
+			assert.Equal(t, stateClosing, old.state)
+			assert.Equal(t, drainRebuild, old.drain)
+			if closed {
+				p.beginClose()
+			}
+
+			p.poolLock.Lock()
+			p.finishClosedLocked(old)
+			proc := p.procs[2]
+			unbound := proc != nil && proc.unbound()
+			p.poolLock.Unlock()
+
+			if closed {
+				assert.Nil(t, proc)
+				return
+			}
+			assert.True(t, unbound, "the replacement is not reserved for the drain requester")
+		})
+	}
 }
 
 // TestFinishPrepareOnce 完成信号只关闭一次，后到的结果不覆盖先到的。
@@ -425,6 +479,8 @@ func TestWaitPreparePublishesOnlyReadyConfig(t *testing.T) {
 
 	kt := kit.New()
 	p.finishConfigure(proc, nil, kt)
+	assert.Equal(t, testInsKey, proc.providerInsKey)
+	assert.Equal(t, "A", proc.providerConfigKey)
 	lease, err := p.waitPrepare(kt, prep)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
@@ -440,22 +496,26 @@ func TestWaitPreparePublishesOnlyReadyConfig(t *testing.T) {
 }
 
 func TestErrorClassification(t *testing.T) {
-	p := &PluginPool{pluginName: "tcloud"}
+	p := pickPool(t, 1, 1, procSpec{id: 1, state: stateConfiguring, key: "A", prepLeft: time.Minute})
+	p.pluginName = "tcloud"
+	proc := p.procs[1]
+	prep := proc.prep
 
-	unavailable := p.unavailableError("configure", context.DeadlineExceeded)
-	assert.ErrorIs(t, unavailable, ErrPoolBusy)
-	assert.ErrorIs(t, unavailable, context.DeadlineExceeded)
-	assert.True(t, IsNotExecuted(unavailable))
-	assert.Equal(t, enumor.TFPluginAcquireOther, acquireMetricResult(unavailable))
+	p.finishConfigure(proc, context.DeadlineExceeded, kit.New())
+	assert.ErrorIs(t, prep.err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, prep.err, ErrPoolBusy)
+	assert.NotErrorIs(t, prep.err, ErrPrepareFailed)
+	assert.False(t, IsNotExecuted(prep.err))
+	assert.Equal(t, enumor.TFPluginAcquireOther, acquireMetricResult(prep.err))
+
+	prepFailed := errors.Join(ErrPrepareFailed, context.DeadlineExceeded)
+	assert.NotErrorIs(t, prepFailed, ErrPoolBusy)
+	assert.True(t, IsNotExecuted(prepFailed))
+	assert.Equal(t, enumor.TFPluginAcquireOther, acquireMetricResult(prepFailed))
 
 	assert.Equal(t, enumor.TFPluginAcquireSuccess, acquireMetricResult(nil))
 	assert.Equal(t, enumor.TFPluginAcquireBusy, acquireMetricResult(ErrPoolBusy))
 	assert.Equal(t, enumor.TFPluginAcquireOther, acquireMetricResult(ErrPoolClosed))
-
-	business := errors.Join(errors.New("configure plugin tcloud failed"), executor.ErrDiagnostic)
-	assert.NotErrorIs(t, business, ErrPoolBusy)
-	assert.False(t, IsNotExecuted(business))
-	assert.Equal(t, enumor.TFPluginAcquireOther, acquireMetricResult(business))
 
 	_, err := p.Acquire(kit.New(), AcquireRequest{ProviderInsID: "inst-1", ProviderInsKey: testInsKey})
 	assert.ErrorIs(t, err, ErrInvalidRequest)
@@ -472,7 +532,8 @@ func TestPoolConfigDefaults(t *testing.T) {
 	one := PoolConfig{MaxProcesses: 1, MinUnbindProcesses: 1, DrainRatio: constant.DefaultTFPluginPoolDrainRatio}
 	one.trySetDefault()
 	require.NoError(t, one.Validate())
-	assert.Equal(t, 1, one.drainLimit())
+	assert.Equal(t, 0, one.drainLimit(0))
+	assert.Equal(t, 1, one.drainLimit(1))
 
 	negative := PoolConfig{MaxProcesses: 4, StartTimeout: -time.Second}
 	negative.trySetDefault()
@@ -489,4 +550,31 @@ func TestRecycleIdleLockedKeepsUnboundMinimum(t *testing.T) {
 
 	assert.Contains(t, p.procs, uint64(1))
 	assert.NotContains(t, p.procs, uint64(2))
+}
+
+func TestClose(t *testing.T) {
+	t.Run("repeated close waits for same completion", func(t *testing.T) {
+		p := pickPool(t, 1, 1)
+		p.wg.Add(1)
+
+		expired, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		assert.ErrorIs(t, p.Close(expired), context.DeadlineExceeded)
+
+		expired2, cancel2 := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel2()
+		assert.ErrorIs(t, p.Close(expired2), context.DeadlineExceeded)
+
+		p.wg.Done()
+		assert.NoError(t, p.Close(context.Background()))
+	})
+
+	t.Run("reports remaining processes that did not confirm exit", func(t *testing.T) {
+		p := pickPool(t, 1, 1, procSpec{id: 1, state: stateRunning, key: "A"})
+		p.procs[1].manager = tfruntime.NewProcessManager("test", "", nil, "", "")
+
+		err := p.Close(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "1 processes did not confirm exit")
+	})
 }

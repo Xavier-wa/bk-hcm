@@ -20,7 +20,6 @@
 package pool
 
 import (
-	"fmt"
 	"slices"
 	"time"
 
@@ -53,7 +52,7 @@ func (p *PluginPool) checkOnce() {
 
 	var exited, unhealthy []*pluginProcess
 	for _, proc := range procs {
-		if proc.manager.Exited() {
+		if proc.exited() {
 			exited = append(exited, proc)
 			continue
 		}
@@ -71,13 +70,9 @@ func (p *PluginPool) checkOnce() {
 	}
 
 	for _, proc := range exited {
-		if p.procs[proc.id] != proc {
-			continue
+		if p.finishClosedLocked(proc) {
+			logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
 		}
-		logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
-		delete(p.procs, proc.id)
-		p.finishPrepareLocked(proc, fmt.Errorf("%w: plugin %s process exited while preparing", ErrPoolBusy,
-			p.pluginName))
 	}
 	for _, proc := range unhealthy {
 		if p.procs[proc.id] == proc && proc.state == stateRunning {
