@@ -21,6 +21,9 @@
 package instance
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 
 	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
@@ -47,6 +50,35 @@ func MergeAndValidateProviderConfig(block *tfjson.SchemaBlock, baseProps, provid
 		return nil, err
 	}
 	return merged, nil
+}
+
+// GetProviderConfigKeys computes the instance and full configuration keys from the resolved configuration.
+func GetProviderConfigKeys(pluginInsConfig, providerConfig map[string]any) (string, string, error) {
+	effectiveInsConfig := make(map[string]any, len(pluginInsConfig))
+	for key := range pluginInsConfig {
+		if value, ok := providerConfig[key]; ok {
+			effectiveInsConfig[key] = value
+		}
+	}
+
+	insKey, err := hashProviderConfig(effectiveInsConfig)
+	if err != nil {
+		return "", "", err
+	}
+	configKey, err := hashProviderConfig(providerConfig)
+	if err != nil {
+		return "", "", err
+	}
+	return insKey, configKey, nil
+}
+
+func hashProviderConfig(config map[string]any) (string, error) {
+	raw, err := json.Marshal(config)
+	if err != nil {
+		return "", errf.New(errf.InvalidParameter, "provider config cannot be encoded for process identity")
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // splitAndValidateProperties 基于 Provider SchemaBlock 校验 properties，并按属性敏感标记同构拆分为 attrs 与 secretAttrs。

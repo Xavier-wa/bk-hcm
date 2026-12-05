@@ -35,40 +35,33 @@ const (
 	stateClosing     procState = "closing"
 )
 
-// binding holds the plugin instance identity and provider configuration bound to a process.
-type binding struct {
-	config     map[string]any
-	identity   string
-	configHash string
-	key        string
-	boundAt    time.Time
-}
-
-func (b *binding) logKey() string {
-	if b == nil {
-		return "-"
-	}
-	return b.identity
-}
-
 // prepare signals completion of a process start/configure operation.
 type prepare struct {
-	done     chan struct{}
-	err      error
-	deadline time.Time
+	done              chan struct{}
+	err               error
+	deadline          time.Time
+	providerConfigKey string
+	providerConfig    map[string]any
 }
 
-func newPrepare(deadline time.Time) *prepare {
-	return &prepare{done: make(chan struct{}), deadline: deadline}
+func newPrepare(deadline time.Time, key string, providerConfig map[string]any) *prepare {
+	return &prepare{
+		done:              make(chan struct{}),
+		deadline:          deadline,
+		providerConfigKey: key,
+		providerConfig:    providerConfig,
+	}
 }
 
 // pluginProcess represents a managed plugin process in the pool, guarded by poolLock.
 type pluginProcess struct {
-	id      uint64
-	state   procState
-	binding *binding
-	// claimed excludes previously assigned processes from prewarm counts, even after binding is cleared.
-	claimed   bool
+	id    uint64
+	state procState
+	// 实例归属在首次认领时写入，即使清空当前配置也不变。实例 ID 只用于排查。
+	providerInsKey    string
+	providerInsID     string
+	providerConfigKey string
+
 	inflight  int
 	draining  bool
 	prep      *prepare
@@ -77,10 +70,16 @@ type pluginProcess struct {
 	exec      executor.Executor
 }
 
+func (proc *pluginProcess) Reusable(configKey string, maxLeases int) bool {
+	return proc.state == stateRunning && !proc.draining && proc.inflight < maxLeases &&
+		proc.providerConfigKey == configKey
+}
+
 func (proc *pluginProcess) idle() bool {
 	return proc.state == stateRunning && proc.inflight == 0 && !proc.draining
 }
 
 func (proc *pluginProcess) unbound() bool {
-	return !proc.claimed && (proc.state == stateStarting || proc.state == stateRunning)
+	return proc.providerInsKey == "" && proc.prep == nil && !proc.draining &&
+		(proc.state == stateStarting || proc.state == stateRunning)
 }

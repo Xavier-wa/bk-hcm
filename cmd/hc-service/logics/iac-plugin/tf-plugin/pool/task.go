@@ -33,12 +33,14 @@ import (
 	"hcm/pkg/logs"
 )
 
-func (p *PluginPool) startCreateLocked(target *binding) *pluginProcess {
+func (p *PluginPool) startCreateLocked(req *AcquireRequest) *pluginProcess {
 	p.procSeq++
-	proc := &pluginProcess{id: p.procSeq, state: stateStarting, binding: target, claimed: target != nil}
+	proc := &pluginProcess{id: p.procSeq, state: stateStarting}
 	p.procs[proc.id] = proc
-	if target != nil {
-		proc.prep = newPrepare(p.now().Add(p.cfg.StartTimeout + p.cfg.ConfigureTimeout))
+	if req != nil {
+		proc.providerInsKey = req.ProviderInsKey
+		proc.providerInsID = req.ProviderInsID
+		proc.prep = newPrepare(p.now().Add(p.cfg.StartTimeout+p.cfg.ConfigureTimeout), req.ProviderConfigKey, req.Config)
 	}
 
 	p.wg.Add(1)
@@ -46,13 +48,16 @@ func (p *PluginPool) startCreateLocked(target *binding) *pluginProcess {
 	return proc
 }
 
-func (p *PluginPool) startConfigureLocked(proc *pluginProcess, target *binding) {
-	proc.binding = target
-	proc.claimed = true
+func (p *PluginPool) startConfigureLocked(proc *pluginProcess, req AcquireRequest) {
+	if proc.providerInsKey == "" {
+		proc.providerInsKey = req.ProviderInsKey
+		proc.providerInsID = req.ProviderInsID
+	}
+	proc.providerConfigKey = ""
 	proc.state = stateConfiguring
-	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout))
+	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout), req.ProviderConfigKey, req.Config)
 	p.wg.Add(1)
-	go p.runConfigure(proc, proc.exec, target.config)
+	go p.runConfigure(proc, proc.exec, proc.prep.providerConfig)
 }
 
 func (p *PluginPool) finishPrepareLocked(proc *pluginProcess, err error) {
@@ -60,6 +65,7 @@ func (p *PluginPool) finishPrepareLocked(proc *pluginProcess, err error) {
 		return
 	}
 	proc.prep.err = err
+	proc.prep.providerConfig = nil
 	close(proc.prep.done)
 	proc.prep = nil
 }
@@ -108,24 +114,24 @@ func (p *PluginPool) finishCreate(proc *pluginProcess, manager *tfruntime.Proces
 		p.finishPrepareLocked(proc, ErrPoolClosed)
 		p.closeProcessLocked(proc)
 
-	case proc.binding == nil:
+	case proc.prep == nil:
 		proc.state = stateRunning
 		proc.idleSince = p.now()
 
 	default:
 		proc.state = stateConfiguring
 		p.wg.Add(1)
-		go p.runConfigure(proc, proc.exec, proc.binding.config)
+		go p.runConfigure(proc, proc.exec, proc.prep.providerConfig)
 	}
 }
 
-func (p *PluginPool) runConfigure(proc *pluginProcess, exec executor.Executor, config map[string]any) {
+func (p *PluginPool) runConfigure(proc *pluginProcess, exec executor.Executor, providerConfig map[string]any) {
 	defer p.wg.Done()
 
 	kt, cancel := p.taskKit(p.cfg.ConfigureTimeout)
 	defer cancel()
 
-	_, err := exec.ConfigureProvider(kt.Ctx, config)
+	_, err := exec.ConfigureProvider(kt.Ctx, providerConfig)
 	p.finishConfigure(proc, err, kt)
 }
 
@@ -143,19 +149,17 @@ func (p *PluginPool) finishConfigure(proc *pluginProcess, err error, kt *kit.Kit
 		p.closeProcessLocked(proc)
 
 	case err == nil:
-		now := p.now()
-		proc.binding.boundAt = now
+		proc.providerConfigKey = proc.prep.providerConfigKey
 		proc.state = stateRunning
-		proc.idleSince = now
+		proc.idleSince = p.now()
 		p.finishPrepareLocked(proc, nil)
-		logs.Infof("plugin %s process %d configured, key: %s, rid: %s", p.pluginName, proc.id,
-			proc.binding.logKey(), kt.Rid)
+		logs.Infof("plugin %s process %d configured, instance: %s, rid: %s", p.pluginName, proc.id,
+			proc.providerInsID, kt.Rid)
 
 	case isBusinessError(err):
-		logs.Errorf("configure plugin %s rejected, err: %v, key: %s, process: %d, rid: %s", p.pluginName,
-			err, proc.binding.logKey(), proc.id, kt.Rid)
+		logs.Errorf("configure plugin %s rejected, err: %v, instance: %s, process: %d, rid: %s", p.pluginName,
+			err, proc.providerInsID, proc.id, kt.Rid)
 		p.finishPrepareLocked(proc, fmt.Errorf("configure plugin %s failed: %w", p.pluginName, err))
-		proc.binding = nil
 		proc.state = stateRunning
 		proc.idleSince = p.now()
 
@@ -168,7 +172,7 @@ func (p *PluginPool) finishConfigure(proc *pluginProcess, err error, kt *kit.Kit
 
 func (p *PluginPool) closeProcessLocked(proc *pluginProcess) {
 	proc.state = stateClosing
-	proc.binding = nil
+	proc.providerConfigKey = ""
 	proc.draining = false
 
 	if proc.manager == nil {

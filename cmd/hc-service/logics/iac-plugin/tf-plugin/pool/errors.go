@@ -26,6 +26,8 @@ var (
 	ErrPoolClosed = errors.New("plugin process pool is closed")
 	// ErrPoolBusy indicates no process is available on this replica and the request was not executed.
 	ErrPoolBusy = errors.New("plugin process pool is busy, request not executed")
+	// ErrWaitPrepareTimeout indicates that the lease request timed out waiting for process preparation.
+	ErrWaitPrepareTimeout = errors.New("wait for plugin process preparation timeout")
 	// ErrInvalidRequest indicates invalid Acquire parameters.
 	ErrInvalidRequest = errors.New("invalid plugin process acquire request")
 	// ErrPluginNotEnabled indicates the plugin has no active pool on this replica.
@@ -36,5 +38,6 @@ var (
 
 // IsNotExecuted 判断错误是否表示请求没有在本副本执行，调用方可换副本重试。
 func IsNotExecuted(err error) bool {
-	return errors.Is(err, ErrPoolBusy) || errors.Is(err, ErrPluginNotEnabled) || errors.Is(err, ErrPoolClosed)
+	return errors.Is(err, ErrPoolBusy) || errors.Is(err, ErrWaitPrepareTimeout) ||
+		errors.Is(err, ErrPluginNotEnabled) || errors.Is(err, ErrPoolClosed)
 }

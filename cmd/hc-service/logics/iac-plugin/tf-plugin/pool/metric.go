@@ -22,22 +22,21 @@ package pool
 import (
 	"errors"
 
-	"hcm/pkg/criteria/constant"
+	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/metrics"
 )
 
-func acquireFailure(err error) string {
+func acquireMetricResult(err error) enumor.TFPluginAcquireMetricResult {
 	switch {
-	case errors.Is(err, ErrPoolClosed):
-		return constant.TFPluginAcquireClosed
-	case errors.Is(err, ErrInvalidRequest):
-		return constant.TFPluginAcquireInvalidRequest
-	case isBusinessError(err):
-		return constant.TFPluginAcquireBusinessError
+	case err == nil:
+		return enumor.TFPluginAcquireSuccess
+	case errors.Is(err, ErrWaitPrepareTimeout):
+		return enumor.TFPluginAcquireWaitTimeout
+	// Process failures may wrap ErrPoolBusy but do not count as pool saturation.
 	case err == ErrPoolBusy: //nolint:errorlint
-		return constant.TFPluginAcquireBusy
+		return enumor.TFPluginAcquireBusy
 	default:
-		return constant.TFPluginAcquireProcessError
+		return enumor.TFPluginAcquireOther
 	}
 }
 

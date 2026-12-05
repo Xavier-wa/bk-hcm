@@ -27,10 +27,10 @@ import (
 	"sync"
 	"time"
 
-	"hcm/pkg/criteria/constant"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
+	cvt "hcm/pkg/tools/converter"
 )
 
 // Options defines options for creating a PluginPool.
@@ -95,9 +95,12 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 	return p, nil
 }
 
-// AcquireRequest defines parameters for acquiring a plugin process lease.
+// AcquireRequest carries the resolved keys and configuration for acquiring a lease.
 type AcquireRequest struct {
-	InstanceID   string
+	ProviderInsID     string
+	ProviderInsKey    string
+	ProviderConfigKey string
+	// Config is read asynchronously and must not be modified after submission.
 	Config       map[string]any
 	TriggerDrain bool
 }
@@ -108,28 +111,28 @@ func (p *PluginPool) Acquire(kt *kit.Kit, req AcquireRequest) (*Lease, error) {
 		return nil, errors.New("kit should not be nil")
 	}
 
-	lease, result, err := p.acquire(kt, req)
-	metrics.IncPluginPoolAcquire(p.pluginName, result)
+	lease, prep, err := p.tryAcquireLease(req)
+	if err == nil && lease == nil {
+		lease, err = p.waitPrepare(kt, prep)
+	}
+	metrics.IncPluginPoolAcquire(p.pluginName, acquireMetricResult(err))
 	return lease, err
 }
 
-func (p *PluginPool) acquire(kt *kit.Kit, req AcquireRequest) (*Lease, string, error) {
-	binding, err := newBinding(req.InstanceID, req.Config)
-	if err != nil {
-		return nil, constant.TFPluginAcquireInvalidRequest, err
+// tryAcquireLease 在池锁内拿 lease 或取得准备信号，不等待业务请求释放 lease。
+// configKey 标识完整配置，用于复用和等待；insKey 标识进程归属，用于判断能否原地改配。
+//
+// 例如，请求的 (insKey, configKey) 为 (A, C1)，依次尝试：
+//  1. 复用已配置为 C1 且还能接请求的进程。
+//  2. 没有可复用进程时，取得正在准备 C1 且未超时的进程的准备信号。
+//  3. 否则，优先把空闲的 (A, C2) 改配为 (A, C1)，跳过 (B, C2)。
+//     没有同归属空闲进程时，尝试认领未绑定的空闲进程。
+//  4. 都选不到时，有空槽就新建进程，池满就返回池忙。
+func (p *PluginPool) tryAcquireLease(req AcquireRequest) (*Lease, *prepare, error) {
+	if req.ProviderInsID == "" || req.ProviderInsKey == "" || req.ProviderConfigKey == "" {
+		return nil, nil, fmt.Errorf("%w: provider instance id, instance key and config key are required", ErrInvalidRequest)
 	}
 
-	lease, prep, err := p.tryAcquire(binding, req.TriggerDrain)
-	switch {
-	case err != nil:
-		return nil, acquireFailure(err), err
-	case lease != nil:
-		return lease, constant.TFPluginAcquireSuccess, nil
-	}
-	return p.waitPrepare(kt, binding.key, prep)
-}
-
-func (p *PluginPool) tryAcquire(target *binding, triggerDrain bool) (*Lease, *prepare, error) {
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
@@ -137,55 +140,54 @@ func (p *PluginPool) tryAcquire(target *binding, triggerDrain bool) (*Lease, *pr
 		return nil, nil, ErrPoolClosed
 	}
 
-	proc, act := p.pickLocked(p.now(), target.key)
-	switch act {
-	case actionDeliver:
+	now := p.now()
+	if proc := p.pickReuseLocked(req.ProviderConfigKey); proc != nil {
 		return p.newLeaseLocked(proc), nil, nil
-	case actionWait:
-		return nil, proc.prep, nil
-	case actionConfigure:
-		p.startConfigureLocked(proc, target)
-		return nil, proc.prep, nil
-	case actionCreate:
-		return nil, p.startCreateLocked(target).prep, nil
-	default:
-		if triggerDrain {
-			p.triggerDrainLocked()
-		}
-		return nil, nil, ErrPoolBusy
 	}
+	if proc := p.pickPreparingLocked(now, req.ProviderConfigKey); proc != nil {
+		return nil, proc.prep, nil
+	}
+	if proc := p.pickIdleLocked(req.ProviderInsKey); proc != nil {
+		p.startConfigureLocked(proc, req)
+		return nil, proc.prep, nil
+	}
+	if len(p.procs) < p.cfg.MaxProcesses {
+		return nil, p.startCreateLocked(cvt.ValToPtr(req)).prep, nil
+	}
+	if req.TriggerDrain {
+		p.triggerDrainLocked(req.ProviderInsKey)
+	}
+	return nil, nil, ErrPoolBusy
 }
 
-func (p *PluginPool) waitPrepare(kt *kit.Kit, key string, prep *prepare) (*Lease, string, error) {
+func (p *PluginPool) waitPrepare(kt *kit.Kit, prep *prepare) (*Lease, error) {
 	ctx := kt.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	timer := time.NewTimer(prep.deadline.Sub(p.now()))
-	defer timer.Stop()
+	waitCtx, cancel := context.WithTimeout(ctx, prep.deadline.Sub(p.now()))
+	defer cancel()
 
 	select {
 	case <-prep.done:
-	case <-ctx.Done():
-		return nil, constant.TFPluginAcquireCanceled, ctx.Err()
-	case <-timer.C:
-		return nil, constant.TFPluginAcquireWaitTimeout, fmt.Errorf("%w: wait for plugin %s process to be prepared timeout",
-			ErrPoolBusy, p.pluginName)
+	case <-waitCtx.Done():
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if waitCtx.Err() != nil {
+		return nil, fmt.Errorf("%w, plugin: %s", ErrWaitPrepareTimeout, p.pluginName)
+	}
 	if prep.err != nil {
-		return nil, acquireFailure(prep.err), prep.err
+		return nil, prep.err
 	}
 
-	lease, err := p.takePrepared(key)
-	if err != nil {
-		return nil, acquireFailure(err), err
-	}
-	return lease, constant.TFPluginAcquireSuccess, nil
+	return p.prepareFinish(prep.providerConfigKey)
 }
 
-func (p *PluginPool) takePrepared(key string) (*Lease, error) {
+func (p *PluginPool) prepareFinish(configKey string) (*Lease, error) {
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
@@ -193,7 +195,7 @@ func (p *PluginPool) takePrepared(key string) (*Lease, error) {
 		return nil, ErrPoolClosed
 	}
 
-	proc := p.pickMatchedLocked(key)
+	proc := p.pickReuseLocked(configKey)
 	if proc == nil {
 		return nil, ErrPoolBusy
 	}
@@ -222,9 +224,10 @@ func (p *PluginPool) release(l *Lease) {
 	}
 
 	if proc.draining {
-		logs.Infof("plugin %s process %d drained, unbound from %s", p.pluginName, proc.id, proc.binding.logKey())
+		logs.Infof("plugin %s process %d drained, cleared config for instance %s", p.pluginName, proc.id,
+			proc.providerInsID)
 		proc.draining = false
-		proc.binding = nil
+		proc.providerConfigKey = ""
 	}
 	proc.idleSince = p.now()
 }

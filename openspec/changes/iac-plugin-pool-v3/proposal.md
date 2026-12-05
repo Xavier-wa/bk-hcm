@@ -4,7 +4,7 @@
 
 ## What Changes
 
-- 区分实例归属与完整配置两个 key；优先复用同身份进程，仅在同实例空闲时原地重配，跨实例必须先确认旧进程退出。
+- 区分实例归属与完整配置两个 key；完整配置相同即可复用，原地重配只允许同归属空闲进程。跨归属置换必须先确认旧进程退出。
 - 补齐异步准备、腾位重建、进程巡检和关闭顺序；按当前池进程数的比例限制 P5 腾位，并按副本内存预算校验各池配置上限之和。
 - 提供池内快照；复用注册入库的 Schema，适配为执行器共享的只读运行时结构。
 - **BREAKING（部署配置）**：启用池时需配置 `maxTotalProcesses`。旧 `minIdleProcesses` 是活跃进程下限，改用只统计未绑定实例进程的 `minUnbindProcesses`；`maxConfigAgeSeconds` 改为按进程寿命轮转的 `maxProcessAgeSeconds`。升级时需按新语义调整，不能原样迁移数值。TF 池巡检配置从 `checkIntervalSeconds` 更名为 `poolCheckIntervalSeconds`，单位不变。

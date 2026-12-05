@@ -23,70 +23,34 @@ import (
 	"cmp"
 	"time"
 
-	"hcm/pkg/criteria/constant"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
 )
 
-type action uint8
-
-const (
-	actionBusy action = iota
-	actionDeliver
-	actionWait
-	actionConfigure
-	actionCreate
-)
-
-// pickLocked selects a process for key by priority:
-// 1. running process with matching key and free lease slot;
-// 2. starting/configuring process preparing for the same key before deadline;
-// 3. idle running process (no current binding preferred);
-// 4. create a new process if below MaxProcesses.
-func (p *PluginPool) pickLocked(now time.Time, key string) (*pluginProcess, action) {
-	if proc := p.pickMatchedLocked(key); proc != nil {
-		return proc, actionDeliver
-	}
-	if proc := p.pickPreparingLocked(now, key); proc != nil {
-		return proc, actionWait
-	}
-	if proc := p.pickIdleLocked(); proc != nil {
-		return proc, actionConfigure
-	}
-	if len(p.procs) < p.cfg.MaxProcesses {
-		return nil, actionCreate
-	}
-	return nil, actionBusy
-}
-
-func (p *PluginPool) pickMatchedLocked(key string) *pluginProcess {
+func (p *PluginPool) pickReuseLocked(configKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if proc.state != stateRunning || proc.draining || proc.inflight >= p.cfg.MaxLeasesPerProcess ||
-			proc.binding == nil || proc.binding.key != key {
+		if !proc.Reusable(configKey, p.cfg.MaxLeasesPerProcess) {
 			continue
 		}
-		if best == nil || betterMatch(proc, best) {
+		if best == nil || betterReuse(proc, best) {
 			best = proc
 		}
 	}
 	return best
 }
 
-func betterMatch(a, b *pluginProcess) bool {
+func betterReuse(a, b *pluginProcess) bool {
 	if a.inflight != b.inflight {
 		return a.inflight > b.inflight
-	}
-	if !a.binding.boundAt.Equal(b.binding.boundAt) {
-		return a.binding.boundAt.After(b.binding.boundAt)
 	}
 	return a.id < b.id
 }
 
-func (p *PluginPool) pickPreparingLocked(now time.Time, key string) *pluginProcess {
+func (p *PluginPool) pickPreparingLocked(now time.Time, configKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if proc.prep == nil || !now.Before(proc.prep.deadline) || proc.binding == nil || proc.binding.key != key {
+		if proc.prep == nil || !now.Before(proc.prep.deadline) || proc.prep.providerConfigKey != configKey {
 			continue
 		}
 		if best == nil || proc.id < best.id {
@@ -96,10 +60,10 @@ func (p *PluginPool) pickPreparingLocked(now time.Time, key string) *pluginProce
 	return best
 }
 
-func (p *PluginPool) pickIdleLocked() *pluginProcess {
+func (p *PluginPool) pickIdleLocked(insKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if !proc.idle() {
+		if !proc.idle() || (proc.providerInsKey != insKey && !proc.unbound()) {
 			continue
 		}
 		if best == nil || betterIdle(proc, best) {
@@ -110,8 +74,13 @@ func (p *PluginPool) pickIdleLocked() *pluginProcess {
 }
 
 func betterIdle(a, b *pluginProcess) bool {
-	if (a.binding == nil) != (b.binding == nil) {
-		return a.binding == nil
+	aBound := a.providerInsKey != ""
+	bBound := b.providerInsKey != ""
+	if aBound && !bBound {
+		return true
+	}
+	if !aBound && bBound {
+		return false
 	}
 	return compareIdle(a, b) < 0
 }
@@ -125,17 +94,17 @@ func (p *PluginPool) newLeaseLocked(proc *pluginProcess) *Lease {
 	return &Lease{pool: p, procID: proc.id, exec: proc.exec, acquiredAt: p.now()}
 }
 
-func (p *PluginPool) triggerDrainLocked() {
-	proc, result := p.pickDrainLocked()
+func (p *PluginPool) triggerDrainLocked(insKey string) {
+	proc := p.pickDrainLocked(insKey)
 	if proc != nil {
 		proc.draining = true
 		logs.Infof("plugin %s process %d starts draining, identity: %s, inflight: %d", p.pluginName, proc.id,
-			proc.binding.logKey(), proc.inflight)
+			proc.providerInsID, proc.inflight)
 	}
-	metrics.IncPluginPoolDrain(p.pluginName, result)
+	metrics.IncPluginPoolDrain(p.pluginName)
 }
 
-func (p *PluginPool) pickDrainLocked() (*pluginProcess, string) {
+func (p *PluginPool) pickDrainLocked(insKey string) *pluginProcess {
 	draining := 0
 	var target *pluginProcess
 	for _, proc := range p.procs {
@@ -143,7 +112,7 @@ func (p *PluginPool) pickDrainLocked() (*pluginProcess, string) {
 			draining++
 			continue
 		}
-		if proc.state != stateRunning || proc.inflight == 0 {
+		if proc.state != stateRunning || proc.inflight == 0 || proc.providerInsKey != insKey {
 			continue
 		}
 		if target == nil || betterDrain(proc, target) {
@@ -151,14 +120,10 @@ func (p *PluginPool) pickDrainLocked() (*pluginProcess, string) {
 		}
 	}
 
-	switch {
-	case draining >= p.cfg.drainLimit():
-		return nil, constant.TFPluginDrainLimited
-	case target == nil:
-		return nil, constant.TFPluginDrainNoCandidate
-	default:
-		return target, constant.TFPluginDrainTriggered
+	if draining >= p.cfg.drainLimit() {
+		return nil
 	}
+	return target
 }
 
 func betterDrain(a, b *pluginProcess) bool {

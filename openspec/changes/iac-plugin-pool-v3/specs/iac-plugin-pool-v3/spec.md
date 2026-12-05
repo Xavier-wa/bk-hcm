@@ -8,14 +8,14 @@
 - **THEN** 拒绝该配置，不创建进程池
 
 ### Requirement: 按有效配置区分实例归属和进程身份
-系统 MUST 在顶层覆盖、显式 `null` 删除、校验和规范化后计算两个 key。`providerInsKey` 只依赖原实例声明字段的有效配置，`providerConfigKey` 同时依赖有效实例配置和完整配置。实例 ID MUST NOT 参与计算；进程首次绑定的 `providerInsKey` MUST NOT 更改。配置身份 MUST NOT 按生效时间过期，进程寿命由轮转策略单独管理。
+系统 MUST 在顶层覆盖、显式 `null` 删除、校验和规范化后计算两个 key。`providerInsKey` 只依赖原实例声明字段的有效配置，`providerConfigKey` 只依赖合并后的完整配置。实例 ID MUST NOT 参与计算；进程首次绑定的 `providerInsKey` MUST NOT 更改。配置身份 MUST NOT 按生效时间过期，进程寿命由轮转策略单独管理。
 
-#### Scenario: 不同 ID 的实例按内容复用
-- **WHEN** 两个实例的有效实例配置与完整配置都相同
-- **THEN** 两个 key 分别相同；只变更额外配置时，仅 `providerConfigKey` 变化
+#### Scenario: 归属不同但完整配置相同
+- **WHEN** 两个请求的 `providerInsKey` 不同，但合并后的完整配置相同
+- **THEN** `providerConfigKey` 相同，可复用已配置进程或合并等待同配置准备，且不改变该进程的归属
 
 ### Requirement: 无队列分配已配置的进程
-Acquire MUST 依次尝试同身份可用进程、同身份准备、同实例空闲进程、可认领的未绑定进程、新建进程、满足 `minProcessAge` 的跨实例空闲置换。同身份可用时优先 `inflight` 最大且未满的进程；跨实例空闲置换按空闲最久选取。准备期间 MUST 仅合并等待同身份，受截止时间和请求上下文约束；没有位置 MUST 立即返回 `ErrPoolBusy`，不得等待在途请求归还。`Release()` MUST 幂等；同一次 Plan 和 Apply MUST 共用一个 lease。
+Acquire MUST 依次尝试同配置可用进程、同配置准备、同归属空闲进程、可认领的未绑定进程、新建进程、满足 `minProcessAge` 的跨实例空闲置换。同配置可用时优先 `inflight` 最大且未满的进程；已绑定进程只有归属相同且空闲时才可原地重配，跨实例空闲置换按空闲最久选取。准备期间 MUST 仅合并等待相同 `providerConfigKey`，受截止时间和请求上下文约束；没有位置 MUST 立即返回 `ErrPoolBusy`，不得等待在途请求归还。`Release()` MUST 幂等；同一次 Plan 和 Apply MUST 共用一个 lease。
 
 #### Scenario: 跨实例置换与取消
 - **WHEN** 池满且只能置换其他实例的空闲进程，启动置换的请求随后取消
@@ -36,8 +36,15 @@ Acquire MUST 依次尝试同身份可用进程、同身份准备、同实例空�
 - **WHEN** 纯超时未达阈值或之后恢复成功，或者收到硬错误
 - **THEN** 未达阈值的纯超时不关闭进程，成功重置计数；硬错误不等待下一轮
 
+### Requirement: 进程池指标按必要结果计数
+`acquire_total` MUST 按 `plugin` 和 `result` 计数；`result` 只允许 `success`、`busy`、`wait_timeout` 和 `other`。`drains_total` MUST 只按 `plugin` 统计腾位尝试次数，不区分尝试结果。
+
+#### Scenario: 进程准备失败不算池忙
+- **WHEN** 进程拉起或配置失败，即使返回的错误包装了 `ErrPoolBusy`
+- **THEN** `acquire_total` 以 `result="other"` 计数，不改变返回给调用方的错误
+
 ### Requirement: 进程池暴露只读快照
-Pool MUST 异步刷新快照，状态变化通知允许合并。快照 MUST 提供 `idle_process`（未占槽数加可认领干净进程）、`idle_instances`（有可重配空闲进程的实例 key 去重）、`identities`（可选身份的最大 `inflight`，未过期的准备计 0）和 `drainable`（按实际 P5 资格计算）。快照 MUST NOT 包含原始配置或凭据。
+Pool MUST 异步刷新快照，状态变化通知允许合并。快照 MUST 提供 `idle_process`（未占槽数加可认领干净进程）、`idle_instances`（有可重配空闲进程的实例 key 去重）、`identities`（可复用进程按 `providerConfigKey` 分组取最大 `inflight`，未过期的准备计 0）和 `drainable`（按实际 P5 资格计算）。快照 MUST NOT 包含原始配置或凭据。
 
 #### Scenario: 状态或资格变化后快照收敛
 - **WHEN** 进程开始准备、腾位或准备等待超期

@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"hcm/pkg/criteria/enumor"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -70,8 +72,8 @@ func initPluginPoolMetric() {
 			Namespace: Namespace,
 			Subsystem: PluginPoolSubSys,
 			Name:      "drains_total",
-			Help:      "the total drain attempts triggered when the pool has no free process, by result.",
-		}, []string{labelPlugin, labelResult})
+			Help:      "the total drain attempts when the pool has no free process.",
+		}, []string{labelPlugin})
 		Register().MustRegister(m.drainTotal)
 
 		pluginPool = m
@@ -79,9 +81,9 @@ func initPluginPoolMetric() {
 }
 
 // IncPluginPoolAcquire records one Acquire call.
-func IncPluginPoolAcquire(plugin, result string) {
+func IncPluginPoolAcquire(plugin string, metricResult enumor.TFPluginAcquireMetricResult) {
 	initPluginPoolMetric()
-	pluginPool.acquireTotal.WithLabelValues(plugin, result).Inc()
+	pluginPool.acquireTotal.WithLabelValues(plugin, string(metricResult)).Inc()
 }
 
 // ObservePluginPoolLeaseHold records how long one lease was held.
@@ -91,9 +93,9 @@ func ObservePluginPoolLeaseHold(plugin string, hold time.Duration) {
 }
 
 // IncPluginPoolDrain records one drain attempt.
-func IncPluginPoolDrain(plugin, result string) {
+func IncPluginPoolDrain(plugin string) {
 	initPluginPoolMetric()
-	pluginPool.drainTotal.WithLabelValues(plugin, result).Inc()
+	pluginPool.drainTotal.WithLabelValues(plugin).Inc()
 }
 
 // PluginPoolStats represents a point-in-time snapshot of a plugin process pool.

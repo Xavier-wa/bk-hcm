@@ -987,7 +987,7 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 	cap := coreplugin.Capabilities{Apply: true, Plan: true}
 	store.plugins["tcloud"] = []coreplugin.IaCPlugin{{
 		ID: "p-1", PluginName: "tcloud", PluginVersion: "1.0.0",
-		Protocol: enumor.IaCPluginProtocolHTTP, State: enumor.IaCPluginStateEnabled,
+		Protocol: enumor.IaCPluginProtocolTFProvider, State: enumor.IaCPluginStateEnabled,
 	}}
 	ps := newTestPluginSchema("tcloud", "1.0.0", cap)
 	ps.ConfigSchema = &tfjson.Schema{
@@ -996,6 +996,7 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 				"secret_id":  {AttributeType: cty.String, Required: true},
 				"secret_key": {AttributeType: cty.String, Required: true, Sensitive: true},
 				"region":     {AttributeType: cty.String, Optional: true},
+				"endpoint":   {AttributeType: cty.String, Optional: true},
 			},
 		},
 	}
@@ -1006,12 +1007,22 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 		Attrs:       map[string]any{"secret_id": "AK-1", "region": "ap-guangzhou"},
 		SecretAttrs: map[string]any{"secret_key": "SK-1"},
 	}
+	store.instances["inst-2"] = &coreplugin.IacPluginInstance{
+		ID:          "inst-2",
+		PluginName:  "tcloud",
+		Attrs:       map[string]any{"secret_id": "AK-1"},
+		SecretAttrs: store.instances["inst-1"].SecretAttrs,
+	}
 
 	dataCli := newMockDataService(store)
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
 	r, err := New(dataCli, schemaMgr, nil, nil, nil)
 	require.NoError(t, err)
 	kt := kit.New()
+
+	t.Run("TF keys follow the effective config", func(t *testing.T) {
+		assertResolvedConfigKeys(t, r, kt)
+	})
 
 	t.Run("merge valid provider_config overrides fields and clears nil optional key", func(t *testing.T) {
 		ctx, err := r.Resolve(kt, proto.CommonInstanceReq{
@@ -1063,4 +1074,38 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "ap-guangzhou", ctx.Properties["region"])
 	})
+}
+
+func assertResolvedConfigKeys(t *testing.T, r *Service, kt *kit.Kit) {
+	t.Helper()
+	resolve := func(id string, extra map[string]any) *RouteContext {
+		t.Helper()
+		ctx, err := r.Resolve(kt, proto.CommonInstanceReq{
+			Plugin: "tcloud", PluginInstanceID: id, TypeName: "tcloud_host", ProviderConfig: extra,
+		}, enumor.IaCPluginOperationPlan)
+		require.NoError(t, err)
+		return ctx
+	}
+
+	base := resolve("inst-1", nil)
+	require.NotEmpty(t, base.ProviderInsKey)
+	require.NotEmpty(t, base.ProviderConfigKey)
+
+	extra := resolve("inst-1", map[string]any{"endpoint": "alternative"})
+	assert.Equal(t, base.ProviderInsKey, extra.ProviderInsKey)
+	assert.NotEqual(t, base.ProviderConfigKey, extra.ProviderConfigKey)
+
+	cleared := resolve("inst-1", map[string]any{"region": nil})
+	assert.NotContains(t, cleared.Properties, "region")
+	assert.NotEqual(t, base.ProviderInsKey, cleared.ProviderInsKey)
+	assert.NotEqual(t, base.ProviderConfigKey, cleared.ProviderConfigKey)
+
+	same := resolve("inst-2", nil)
+	assert.Equal(t, cleared.ProviderInsKey, same.ProviderInsKey)
+	assert.Equal(t, cleared.ProviderConfigKey, same.ProviderConfigKey)
+
+	otherOwner := resolve("inst-2", map[string]any{"region": "ap-guangzhou"})
+	assert.Equal(t, base.Properties, otherOwner.Properties)
+	assert.NotEqual(t, base.ProviderInsKey, otherOwner.ProviderInsKey)
+	assert.Equal(t, base.ProviderConfigKey, otherOwner.ProviderConfigKey)
 }

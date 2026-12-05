@@ -121,3 +121,17 @@ func (s IaCPluginTaskStatus) Validate() error {
 		return fmt.Errorf("unsupported iac plugin task status: %s", s)
 	}
 }
+
+// TFPluginAcquireMetricResult is the result label of the plugin pool acquire counter.
+type TFPluginAcquireMetricResult string
+
+const (
+	// TFPluginAcquireSuccess indicates a lease was acquired.
+	TFPluginAcquireSuccess TFPluginAcquireMetricResult = "success"
+	// TFPluginAcquireBusy indicates no process was available.
+	TFPluginAcquireBusy TFPluginAcquireMetricResult = "busy"
+	// TFPluginAcquireWaitTimeout indicates that waiting for process preparation timed out.
+	TFPluginAcquireWaitTimeout TFPluginAcquireMetricResult = "wait_timeout"
+	// TFPluginAcquireOther covers all other acquisition failures.
+	TFPluginAcquireOther TFPluginAcquireMetricResult = "other"
+)

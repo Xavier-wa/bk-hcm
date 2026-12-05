@@ -27,7 +27,9 @@ import (
 // RouteContext carries the resolved plugin record, active schema, and instance plaintext properties.
 // Warning: Properties contains decrypted plaintext credentials and must never be logged or serialized into errors.
 type RouteContext struct {
-	Plugin     *coreplugin.IaCPlugin
-	Schema     *coreplugin.PluginSchema
-	Properties map[string]any
+	Plugin            *coreplugin.IaCPlugin
+	Schema            *coreplugin.PluginSchema
+	Properties        map[string]any
+	ProviderInsKey    string
+	ProviderConfigKey string
 }

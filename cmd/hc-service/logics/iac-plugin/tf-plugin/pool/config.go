@@ -20,11 +20,7 @@
 package pool
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"hcm/pkg/criteria/constant"
@@ -130,30 +126,4 @@ func (c PoolConfig) drainLimit() int {
 		return 0
 	}
 	return max(1, c.MaxProcesses/2)
-}
-
-func newBinding(instanceID string, config map[string]any) (*binding, error) {
-	if instanceID == "" {
-		return nil, fmt.Errorf("%w: plugin instance id should not be empty", ErrInvalidRequest)
-	}
-	hash, err := configHash(config)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	return &binding{
-		config:     config,
-		identity:   instanceID,
-		configHash: hash,
-		key:        instanceID + "/" + hash,
-	}, nil
-}
-
-func configHash(config map[string]any) (string, error) {
-	raw, err := json.Marshal(config)
-	if err != nil {
-		return "", fmt.Errorf("provider config cannot be encoded: %T", err)
-	}
-
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
 }

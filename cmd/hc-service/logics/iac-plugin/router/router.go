@@ -122,11 +122,12 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		return nil, err
 	}
 
-	props, err := s.getInstanceProperties(kt, commonReq.Plugin, commonReq.PluginInstanceID)
+	insProps, err := s.getInstanceProperties(kt, commonReq.Plugin, commonReq.PluginInstanceID)
 	if err != nil {
 		return nil, err
 	}
 
+	props := insProps
 	if len(commonReq.ProviderConfig) > 0 {
 		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
 			return nil, errf.Newf(errf.Aborted,
@@ -141,10 +142,20 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		}
 	}
 
+	var insKey, configKey string
+	if targetPlugin.Protocol == enumor.IaCPluginProtocolTFProvider {
+		insKey, configKey, err = plugininst.GetProviderConfigKeys(insProps, props)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &RouteContext{
-		Plugin:     targetPlugin,
-		Schema:     schema,
-		Properties: props,
+		Plugin:            targetPlugin,
+		Schema:            schema,
+		Properties:        props,
+		ProviderInsKey:    insKey,
+		ProviderConfigKey: configKey,
 	}, nil
 }
 
