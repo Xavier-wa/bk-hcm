@@ -157,8 +157,6 @@ iacPlugin:
       minUnbindProcesses: 1
       # Maximum time to wait for in-flight RPCs to finish before stopping the process (seconds).
       graceCloseTimeoutSeconds: 10
-      # Consecutive health-check timeouts before closing a process.
-      healthCheckFailLimit: 3
       # Fraction of occupied slots allowed to drain; 0 disables request-triggered draining.
       drainRatio: 0.33
       # Time between process pool inspections (seconds).

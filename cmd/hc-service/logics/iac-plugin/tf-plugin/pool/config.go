@@ -36,12 +36,11 @@ type PoolConfig struct {
 	IdleReclaimTimeout  time.Duration
 	PoolCheckInterval   time.Duration
 
-	MinUnbindProcesses   int
-	MinProcessAge        time.Duration
-	MaxProcessAge        time.Duration
-	GraceCloseTimeout    time.Duration
-	HealthCheckFailLimit int
-	DrainRatio           float64
+	MinUnbindProcesses int
+	MinProcessAge      time.Duration
+	MaxProcessAge      time.Duration
+	GraceCloseTimeout  time.Duration
+	DrainRatio         float64
 }
 
 func (c *PoolConfig) trySetDefault() {
@@ -69,9 +68,6 @@ func (c *PoolConfig) trySetDefault() {
 	if c.GraceCloseTimeout == 0 {
 		c.GraceCloseTimeout = constant.DefaultTFPluginPoolGraceCloseTimeout
 	}
-	if c.HealthCheckFailLimit == 0 {
-		c.HealthCheckFailLimit = constant.DefaultTFPluginPoolHealthCheckFailLimit
-	}
 }
 
 // Validate validates pool configuration after applying defaults.
@@ -90,9 +86,6 @@ func (c PoolConfig) Validate() error {
 	}
 	if c.MinProcessAge <= 0 || c.MaxProcessAge <= 0 || c.GraceCloseTimeout <= 0 {
 		return errors.New("minProcessAge, maxProcessAge and graceCloseTimeout should be greater than 0")
-	}
-	if c.HealthCheckFailLimit <= 0 {
-		return errors.New("healthCheckFailLimit should be greater than 0")
 	}
 	if !(c.DrainRatio >= 0 && c.DrainRatio <= 1) {
 		return errors.New("drainRatio should be in [0, 1]")

@@ -200,12 +200,11 @@ func toPoolConfig(cfg cc.IaCPluginPoolConfig) pool.PoolConfig {
 		IdleReclaimTimeout:  seconds(cfg.IdleReclaimSeconds),
 		PoolCheckInterval:   seconds(cfg.PoolCheckIntervalSeconds),
 
-		MinUnbindProcesses:   cfg.MinUnbindProcesses,
-		MinProcessAge:        seconds(cfg.MinProcessAgeSeconds),
-		MaxProcessAge:        seconds(cfg.MaxProcessAgeSeconds),
-		GraceCloseTimeout:    seconds(cfg.GraceCloseTimeoutSeconds),
-		HealthCheckFailLimit: cfg.HealthCheckFailLimit,
-		DrainRatio:           cvt.PtrToVal(cfg.DrainRatio),
+		MinUnbindProcesses: cfg.MinUnbindProcesses,
+		MinProcessAge:      seconds(cfg.MinProcessAgeSeconds),
+		MaxProcessAge:      seconds(cfg.MaxProcessAgeSeconds),
+		GraceCloseTimeout:  seconds(cfg.GraceCloseTimeoutSeconds),
+		DrainRatio:         cvt.PtrToVal(cfg.DrainRatio),
 	}
 }
 

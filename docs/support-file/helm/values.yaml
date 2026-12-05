@@ -427,8 +427,6 @@ hcservice:
         minUnbindProcesses: 1
         # 停止进程前等待在途 RPC 排空的最长时间（秒）。
         graceCloseTimeoutSeconds: 10
-        # 探活连续超时达到此次数后关闭进程。
-        healthCheckFailLimit: 3
         # 腾位名额占当前已占槽进程数的比例，0 禁用请求触发的腾位。
         drainRatio: 0.33
         # 池内巡检周期（秒）

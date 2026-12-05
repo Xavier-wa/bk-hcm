@@ -1394,7 +1394,6 @@ type IaCPluginPoolConfig struct {
 	MinProcessAgeSeconds         uint                             `yaml:"minProcessAgeSeconds"`
 	MaxProcessAgeSeconds         uint                             `yaml:"maxProcessAgeSeconds"`
 	GraceCloseTimeoutSeconds     uint                             `yaml:"graceCloseTimeoutSeconds"`
-	HealthCheckFailLimit         int                              `yaml:"healthCheckFailLimit"`
 	DrainRatio                   *float64                         `yaml:"drainRatio"`
 	PoolCheckIntervalSeconds     uint                             `yaml:"poolCheckIntervalSeconds"`
 	RegistryCheckIntervalSeconds uint                             `yaml:"registryCheckIntervalSeconds"`
@@ -1486,8 +1485,7 @@ func (c IaCPluginPoolConfig) Validate() error {
 	if c.Enabled && c.MaxTotalProcesses <= 0 {
 		return errors.New("iacPlugin.tf.pool.maxTotalProcesses should be greater than 0 when enabled")
 	}
-	if c.MaxTotalProcesses < 0 || c.MaxProcesses < 0 || c.MaxLeasesPerProcess < 0 ||
-		c.MinUnbindProcesses < 0 || c.HealthCheckFailLimit < 0 {
+	if c.MaxTotalProcesses < 0 || c.MaxProcesses < 0 || c.MaxLeasesPerProcess < 0 || c.MinUnbindProcesses < 0 {
 		return errors.New("iacPlugin.tf.pool counts should not be negative")
 	}
 	if ratio := cvt.PtrToVal(c.DrainRatio); !(ratio >= 0 && ratio <= 1) {

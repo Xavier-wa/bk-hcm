@@ -26,6 +26,8 @@ import (
 	"hcm/pkg/logs"
 )
 
+const rotationJitterPercent = 15
+
 func (p *PluginPool) checkLoop() {
 	defer p.wg.Done()
 
@@ -43,15 +45,48 @@ func (p *PluginPool) checkLoop() {
 	}
 }
 
-// checkOnce 一轮巡检：
-//  1. 锁外检查进程是否退出、连接是否可用；
-//  2. 删除已退出的进程（准备中的以"未执行"结束这次准备），关闭连接不可用的 running 进程；
-//  3. 对齐保底进程数并回收超时空闲进程。
+// checkOnce 一轮巡检，锁外检查退出与探活，锁内按顺序执行 5 个巡检任务。
 func (p *PluginPool) checkOnce() {
-	procs := p.processesWithManager()
+	exited, unhealthy := p.probeProcesses()
 
-	var exited, unhealthy []*pluginProcess
-	for _, proc := range procs {
+	p.poolLock.Lock()
+	defer p.poolLock.Unlock()
+
+	if p.closed {
+		return
+	}
+
+	now := p.now()
+	p.cleanExitedLocked(exited)
+	p.closeUnhealthyLocked(unhealthy)
+	p.rotateExpiredLocked(now)
+	p.recycleIdleLocked(now)
+	p.ensureMinUnboundLocked()
+}
+
+func (p *PluginPool) probeProcesses() (exited, unhealthy []*pluginProcess) {
+	var running []*pluginProcess
+	p.poolLock.Lock()
+	if !p.closed {
+		for _, proc := range p.procs {
+			if proc.manager == nil {
+				continue
+			}
+			if proc.exited() {
+				exited = append(exited, proc)
+				continue
+			}
+			if proc.state == stateRunning {
+				running = append(running, proc)
+			}
+		}
+	}
+	p.poolLock.Unlock()
+
+	for _, proc := range running {
+		if p.ctx.Err() != nil {
+			return nil, nil
+		}
 		if proc.exited() {
 			exited = append(exited, proc)
 			continue
@@ -61,46 +96,57 @@ func (p *PluginPool) checkOnce() {
 			unhealthy = append(unhealthy, proc)
 		}
 	}
+	return exited, unhealthy
+}
 
-	p.poolLock.Lock()
-	defer p.poolLock.Unlock()
-
-	if p.closed {
-		return
-	}
-
+func (p *PluginPool) cleanExitedLocked(exited []*pluginProcess) {
 	for _, proc := range exited {
 		if p.finishClosedLocked(proc) {
 			logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
 		}
 	}
+}
+
+func (p *PluginPool) closeUnhealthyLocked(unhealthy []*pluginProcess) {
 	for _, proc := range unhealthy {
 		if p.procs[proc.id] == proc && proc.state == stateRunning {
 			p.closeProcessLocked(proc)
 		}
 	}
-
-	p.recycleIdleLocked(p.now())
 }
 
-func (p *PluginPool) processesWithManager() []*pluginProcess {
-	p.poolLock.Lock()
-	defer p.poolLock.Unlock()
-
-	if p.closed {
-		return nil
-	}
-
-	procs := make([]*pluginProcess, 0, len(p.procs))
+// rotateExpiredLocked 轮转超龄的已绑定进程：空闲直接关闭，忙碌标记为 drainRebuild。
+func (p *PluginPool) rotateExpiredLocked(now time.Time) {
 	for _, proc := range p.procs {
-		if proc.manager != nil {
-			procs = append(procs, proc)
+		if proc.state != stateRunning || proc.providerInsKey == "" || proc.drain != drainNone {
+			continue
 		}
+		maxAge := p.maxProcessAge(proc.id)
+		if maxAge <= 0 || now.Sub(proc.createdAt) < maxAge {
+			continue
+		}
+		if proc.inflight == 0 {
+			logs.Infof("plugin %s process %d reached max age, closing idle process for instance %s",
+				p.pluginName, proc.id, proc.providerInsID)
+			p.closeProcessLocked(proc)
+			continue
+		}
+		proc.drain = drainRebuild
+		logs.Infof("plugin %s process %d reached max age, draining busy process for instance %s, inflight: %d",
+			p.pluginName, proc.id, proc.providerInsID, proc.inflight)
 	}
-	return procs
 }
 
-// recycleIdleLocked 回收超时空闲进程，并为尚未被认领的进程保底。
+func (p *PluginPool) maxProcessAge(procID uint64) time.Duration {
+	if p.cfg.MaxProcessAge <= 0 {
+		return 0
+	}
+	// 按进程 ID 映射到 [-15%, +15%]，避免同批创建的进程同时轮转。
+	offset := int64(procID%(rotationJitterPercent*2+1)) - rotationJitterPercent
+	return p.cfg.MaxProcessAge + time.Duration(float64(p.cfg.MaxProcessAge)*float64(offset)/100)
+}
+
+// recycleIdleLocked 回收超时空闲进程，保留未绑定保底数。
 func (p *PluginPool) recycleIdleLocked(now time.Time) {
 	unbound := 0
 	var expired []*pluginProcess
@@ -122,6 +168,16 @@ func (p *PluginPool) recycleIdleLocked(now time.Time) {
 			unbound--
 		}
 		p.closeProcessLocked(proc)
+	}
+}
+
+// ensureMinUnboundLocked 补齐未绑定保底进程数，不超过容量上限。
+func (p *PluginPool) ensureMinUnboundLocked() {
+	unbound := 0
+	for _, proc := range p.procs {
+		if proc.unbound() {
+			unbound++
+		}
 	}
 
 	n := min(p.cfg.MinUnbindProcesses-unbound, p.cfg.MaxProcesses-len(p.procs))

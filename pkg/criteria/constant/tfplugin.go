@@ -78,8 +78,6 @@ const (
 	DefaultTFPluginPoolMaxProcessAge = 8 * time.Hour
 	// DefaultTFPluginPoolGraceCloseTimeout is the grace period for in-flight RPCs to finish.
 	DefaultTFPluginPoolGraceCloseTimeout = 10 * time.Second
-	// DefaultTFPluginPoolHealthCheckFailLimit is the consecutive probe timeout threshold.
-	DefaultTFPluginPoolHealthCheckFailLimit = 3
 	// DefaultTFPluginPoolDrainRatio is the fraction of occupied slots that may drain.
 	DefaultTFPluginPoolDrainRatio = 0.33
 	// DefaultTFPluginPoolSyncSeconds 同步已启用插件并建池/关池的默认周期（秒）
