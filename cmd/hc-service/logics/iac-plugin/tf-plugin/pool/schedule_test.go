@@ -55,7 +55,7 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 
 	// 只测选进程规则，不经过 NewPluginPool：它会启动后台协程预热进程，与这里手工构造的进程表互相干扰。
 	p := &PluginPool{
-		cfg:   PoolConfig{MaxProcesses: maxProcs, MaxLeasesPerProcess: maxLeases, MaxConfigAge: 30 * time.Minute},
+		cfg:   PoolConfig{MaxProcesses: maxProcs, MaxLeasesPerProcess: maxLeases},
 		now:   func() time.Time { return testNow },
 		ctx:   context.Background(),
 		procs: make(map[uint64]*pluginProcess),
@@ -66,6 +66,7 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 			idleSince: baseTime.Add(s.idle)}
 		if s.key != "" {
 			proc.binding = &binding{key: s.key, identity: s.key}
+			proc.claimed = true
 			switch s.state {
 			case stateRunning:
 				proc.binding.boundAt = testNow.Add(-s.boundAgo)
@@ -80,7 +81,6 @@ func pickPool(t *testing.T, maxProcs, maxLeases int, specs ...procSpec) *PluginP
 
 func TestPickRules(t *testing.T) {
 	fresh := time.Minute
-	expired := time.Hour
 
 	cases := []struct {
 		name      string
@@ -165,18 +165,11 @@ func TestPickRules(t *testing.T) {
 			wantAct: actionBusy,
 		},
 		{
-			name: "expired match falls to rule 3 on the same process", maxProcs: 1, maxLeases: 1,
+			name: "matching configuration does not expire", maxProcs: 1, maxLeases: 2,
 			procs: []procSpec{
-				{id: 1, state: stateRunning, key: "A", boundAgo: expired},
+				{id: 1, state: stateRunning, key: "A", boundAgo: time.Hour, inflight: 1},
 			},
-			wantAct: actionConfigure, wantProc: 1,
-		},
-		{
-			name: "expired busy process is neither delivered nor reconfigured", maxProcs: 1, maxLeases: 2,
-			procs: []procSpec{
-				{id: 1, state: stateRunning, key: "A", boundAgo: expired, inflight: 1},
-			},
-			wantAct: actionBusy,
+			wantAct: actionDeliver, wantProc: 1,
 		},
 		{
 			name: "rule 2 waits for preparing same key", maxProcs: 2, maxLeases: 2,
@@ -268,10 +261,16 @@ func TestPickDrain(t *testing.T) {
 	cases := []struct {
 		name       string
 		maxProcs   int
+		noDrain    bool
 		procs      []procSpec
 		wantResult string
 		wantProc   uint64
 	}{
+		{
+			name: "zero drain ratio disables draining", maxProcs: 1, noDrain: true,
+			procs:      []procSpec{{id: 1, state: stateRunning, key: "A", inflight: 3}},
+			wantResult: constant.TFPluginDrainLimited,
+		},
 		{
 			name: "picks lowest inflight", maxProcs: 4,
 			procs: []procSpec{
@@ -321,6 +320,9 @@ func TestPickDrain(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := pickPool(t, c.maxProcs, 10, c.procs...)
+			if !c.noDrain {
+				p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
+			}
 
 			proc, result := p.pickDrainLocked()
 			assert.Equal(t, c.wantResult, result)
@@ -424,9 +426,9 @@ func TestPoolConfigDefaults(t *testing.T) {
 	cfg.trySetDefault()
 	require.NoError(t, cfg.Validate())
 	assert.Equal(t, constant.DefaultTFPluginPoolStartTimeout, cfg.StartTimeout)
-	assert.Equal(t, 2, cfg.drainLimit())
+	assert.Zero(t, cfg.DrainRatio)
 
-	one := PoolConfig{MaxProcesses: 1, MinIdleProcesses: 1}
+	one := PoolConfig{MaxProcesses: 1, MinUnbindProcesses: 1, DrainRatio: constant.DefaultTFPluginPoolDrainRatio}
 	one.trySetDefault()
 	require.NoError(t, one.Validate())
 	assert.Equal(t, 1, one.drainLimit())
@@ -436,19 +438,14 @@ func TestPoolConfigDefaults(t *testing.T) {
 	assert.Error(t, negative.Validate())
 }
 
-func TestBindingValid(t *testing.T) {
-	now := baseTime
-	age := time.Minute
+func TestRecycleIdleLockedKeepsUnboundMinimum(t *testing.T) {
+	p := pickPool(t, 2, 1, procSpec{id: 1, state: stateRunning}, procSpec{id: 2, state: stateRunning})
+	p.cfg.MinUnbindProcesses = 1
+	p.cfg.IdleReclaimTimeout = time.Minute
+	p.procs[2].claimed = true
 
-	var nilBinding *binding
-	assert.False(t, nilBinding.valid(now, age))
+	p.recycleIdleLocked(testNow)
 
-	configuring := &binding{key: "A"}
-	assert.False(t, configuring.valid(now, age), "configuring binding is not effective")
-
-	effective := &binding{key: "A", boundAt: now.Add(-30 * time.Second)}
-	assert.True(t, effective.valid(now, age))
-
-	boundary := &binding{key: "A", boundAt: now.Add(-age)}
-	assert.False(t, boundary.valid(now, age), "expires exactly at maxConfigAge")
+	assert.Contains(t, p.procs, uint64(1))
+	assert.NotContains(t, p.procs, uint64(2))
 }

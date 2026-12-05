@@ -64,18 +64,24 @@ const (
 	DefaultTFPluginPoolMaxProcesses = 4
 	// DefaultTFPluginPoolMaxLeasesPerProcess 单进程默认最大并发 lease 数
 	DefaultTFPluginPoolMaxLeasesPerProcess = 4
-	// DefaultTFPluginPoolMinIdleProcesses 进程池默认最少空闲进程数
-	DefaultTFPluginPoolMinIdleProcesses = 2
 	// DefaultTFPluginPoolStartTimeout 拉起插件进程默认超时时间
 	DefaultTFPluginPoolStartTimeout = 30 * time.Second
 	// DefaultTFPluginPoolConfigureTimeout 配置插件进程默认超时时间
 	DefaultTFPluginPoolConfigureTimeout = 30 * time.Second
 	// DefaultTFPluginPoolIdleReclaimTimeout 空闲进程回收默认超时时间
 	DefaultTFPluginPoolIdleReclaimTimeout = 10 * time.Minute
-	// DefaultTFPluginPoolMaxConfigAge 单次配置可复用的默认最长时间
-	DefaultTFPluginPoolMaxConfigAge = 30 * time.Minute
 	// DefaultTFPluginPoolCheckInterval 进程池内部巡检默认周期
 	DefaultTFPluginPoolCheckInterval = 30 * time.Second
+	// DefaultTFPluginPoolMinProcessAge is the minimum age for replacement or draining.
+	DefaultTFPluginPoolMinProcessAge = 10 * time.Second
+	// DefaultTFPluginPoolMaxProcessAge is the process rotation age before jitter.
+	DefaultTFPluginPoolMaxProcessAge = 8 * time.Hour
+	// DefaultTFPluginPoolGraceCloseTimeout is the grace period for in-flight RPCs to finish.
+	DefaultTFPluginPoolGraceCloseTimeout = 10 * time.Second
+	// DefaultTFPluginPoolHealthCheckFailLimit is the consecutive probe timeout threshold.
+	DefaultTFPluginPoolHealthCheckFailLimit = 3
+	// DefaultTFPluginPoolDrainRatio is the fraction of occupied slots that may drain.
+	DefaultTFPluginPoolDrainRatio = 0.33
 	// DefaultTFPluginPoolSyncSeconds 同步已启用插件并建池/关池的默认周期（秒）
 	DefaultTFPluginPoolSyncSeconds = 5
 

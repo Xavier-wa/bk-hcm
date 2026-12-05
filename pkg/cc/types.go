@@ -1384,23 +1384,28 @@ type IaCPluginTFConfig struct {
 // IaCPluginPoolConfig tf_provider 插件进程池配置。
 type IaCPluginPoolConfig struct {
 	Enabled                      bool                             `yaml:"enabled"`
+	MaxTotalProcesses            int                              `yaml:"maxTotalProcesses"`
 	MaxProcesses                 int                              `yaml:"maxProcesses"`
 	MaxLeasesPerProcess          int                              `yaml:"maxLeasesPerProcess"`
-	MinIdleProcesses             int                              `yaml:"minIdleProcesses"`
+	MinUnbindProcesses           int                              `yaml:"minUnbindProcesses"`
 	StartTimeoutSeconds          uint                             `yaml:"startTimeoutSeconds"`
 	ConfigureTimeoutSeconds      uint                             `yaml:"configureTimeoutSeconds"`
 	IdleReclaimSeconds           uint                             `yaml:"idleReclaimSeconds"`
-	MaxConfigAgeSeconds          uint                             `yaml:"maxConfigAgeSeconds"`
-	CheckIntervalSeconds         uint                             `yaml:"checkIntervalSeconds"`
+	MinProcessAgeSeconds         uint                             `yaml:"minProcessAgeSeconds"`
+	MaxProcessAgeSeconds         uint                             `yaml:"maxProcessAgeSeconds"`
+	GraceCloseTimeoutSeconds     uint                             `yaml:"graceCloseTimeoutSeconds"`
+	HealthCheckFailLimit         int                              `yaml:"healthCheckFailLimit"`
+	DrainRatio                   *float64                         `yaml:"drainRatio"`
+	PoolCheckIntervalSeconds     uint                             `yaml:"poolCheckIntervalSeconds"`
 	RegistryCheckIntervalSeconds uint                             `yaml:"registryCheckIntervalSeconds"`
 	Plugins                      map[string]IaCPluginPoolOverride `yaml:"plugins"`
 }
 
-// IaCPluginPoolOverride 单个插件池对默认参数的覆盖（0 表示沿用默认值）。
+// IaCPluginPoolOverride 单池覆盖参数，minUnbindProcesses 可显式设为 0，其余 0 表示继承。
 type IaCPluginPoolOverride struct {
-	MaxProcesses        int `yaml:"maxProcesses"`
-	MaxLeasesPerProcess int `yaml:"maxLeasesPerProcess"`
-	MinIdleProcesses    int `yaml:"minIdleProcesses"`
+	MaxProcesses        int  `yaml:"maxProcesses"`
+	MaxLeasesPerProcess int  `yaml:"maxLeasesPerProcess"`
+	MinUnbindProcesses  *int `yaml:"minUnbindProcesses"`
 }
 
 // IaCPluginHTTPConfig defines http iac plugin config.
@@ -1471,18 +1476,28 @@ func (c *IaCPluginPoolConfig) trySetDefault() {
 	if c.RegistryCheckIntervalSeconds == 0 {
 		c.RegistryCheckIntervalSeconds = constant.DefaultTFPluginPoolSyncSeconds
 	}
+	if c.DrainRatio == nil {
+		c.DrainRatio = cvt.ValToPtr(constant.DefaultTFPluginPoolDrainRatio)
+	}
 }
 
 // Validate IaCPluginPoolConfig.
 func (c IaCPluginPoolConfig) Validate() error {
-	if c.MaxProcesses < 0 || c.MaxLeasesPerProcess < 0 || c.MinIdleProcesses < 0 {
+	if c.Enabled && c.MaxTotalProcesses <= 0 {
+		return errors.New("iacPlugin.tf.pool.maxTotalProcesses should be greater than 0 when enabled")
+	}
+	if c.MaxTotalProcesses < 0 || c.MaxProcesses < 0 || c.MaxLeasesPerProcess < 0 ||
+		c.MinUnbindProcesses < 0 || c.HealthCheckFailLimit < 0 {
 		return errors.New("iacPlugin.tf.pool counts should not be negative")
+	}
+	if ratio := cvt.PtrToVal(c.DrainRatio); !(ratio >= 0 && ratio <= 1) {
+		return errors.New("iacPlugin.tf.pool.drainRatio should be in [0, 1]")
 	}
 	for name, o := range c.Plugins {
 		if name == "" {
 			return errors.New("iacPlugin.tf.pool.plugins should not contain an empty plugin name")
 		}
-		if o.MaxProcesses < 0 || o.MaxLeasesPerProcess < 0 || o.MinIdleProcesses < 0 {
+		if o.MaxProcesses < 0 || o.MaxLeasesPerProcess < 0 || cvt.PtrToVal(o.MinUnbindProcesses) < 0 {
 			return fmt.Errorf("iacPlugin.tf.pool.plugins.%s counts should not be negative", name)
 		}
 	}

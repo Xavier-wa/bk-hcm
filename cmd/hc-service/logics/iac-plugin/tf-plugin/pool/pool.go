@@ -193,7 +193,7 @@ func (p *PluginPool) takePrepared(key string) (*Lease, error) {
 		return nil, ErrPoolClosed
 	}
 
-	proc := p.pickMatchedLocked(p.now(), key)
+	proc := p.pickMatchedLocked(key)
 	if proc == nil {
 		return nil, ErrPoolBusy
 	}

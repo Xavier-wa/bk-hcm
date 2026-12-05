@@ -39,18 +39,18 @@ const (
 )
 
 // pickLocked selects a process for key by priority:
-// 1. running process with matching valid key and free lease slot;
+// 1. running process with matching key and free lease slot;
 // 2. starting/configuring process preparing for the same key before deadline;
-// 3. idle running process (unbound/expired preferred over bound to another key);
+// 3. idle running process (no current binding preferred);
 // 4. create a new process if below MaxProcesses.
 func (p *PluginPool) pickLocked(now time.Time, key string) (*pluginProcess, action) {
-	if proc := p.pickMatchedLocked(now, key); proc != nil {
+	if proc := p.pickMatchedLocked(key); proc != nil {
 		return proc, actionDeliver
 	}
 	if proc := p.pickPreparingLocked(now, key); proc != nil {
 		return proc, actionWait
 	}
-	if proc := p.pickIdleLocked(now); proc != nil {
+	if proc := p.pickIdleLocked(); proc != nil {
 		return proc, actionConfigure
 	}
 	if len(p.procs) < p.cfg.MaxProcesses {
@@ -59,11 +59,11 @@ func (p *PluginPool) pickLocked(now time.Time, key string) (*pluginProcess, acti
 	return nil, actionBusy
 }
 
-func (p *PluginPool) pickMatchedLocked(now time.Time, key string) *pluginProcess {
+func (p *PluginPool) pickMatchedLocked(key string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
 		if proc.state != stateRunning || proc.draining || proc.inflight >= p.cfg.MaxLeasesPerProcess ||
-			!proc.binding.valid(now, p.cfg.MaxConfigAge) || proc.binding.key != key {
+			proc.binding == nil || proc.binding.key != key {
 			continue
 		}
 		if best == nil || betterMatch(proc, best) {
@@ -96,24 +96,22 @@ func (p *PluginPool) pickPreparingLocked(now time.Time, key string) *pluginProce
 	return best
 }
 
-func (p *PluginPool) pickIdleLocked(now time.Time) *pluginProcess {
+func (p *PluginPool) pickIdleLocked() *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
 		if !proc.idle() {
 			continue
 		}
-		if best == nil || p.betterIdle(now, proc, best) {
+		if best == nil || betterIdle(proc, best) {
 			best = proc
 		}
 	}
 	return best
 }
 
-func (p *PluginPool) betterIdle(now time.Time, a, b *pluginProcess) bool {
-	aValid := a.binding.valid(now, p.cfg.MaxConfigAge)
-	bValid := b.binding.valid(now, p.cfg.MaxConfigAge)
-	if aValid != bValid {
-		return !aValid
+func betterIdle(a, b *pluginProcess) bool {
+	if (a.binding == nil) != (b.binding == nil) {
+		return a.binding == nil
 	}
 	return compareIdle(a, b) < 0
 }

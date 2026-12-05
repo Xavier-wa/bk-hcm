@@ -40,9 +40,10 @@ import (
 
 // PluginRegistryOptions defines options for creating a PluginRegistry.
 type PluginRegistryOptions struct {
-	Pool          PoolConfig
-	Overrides     map[string]PoolOverride
-	CheckInterval time.Duration
+	Pool              PoolConfig
+	Overrides         map[string]PoolOverride
+	CheckInterval     time.Duration
+	MaxTotalProcesses int
 }
 
 func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
@@ -50,6 +51,38 @@ func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
 		return o.Pool.Override(override)
 	}
 	return o.Pool
+}
+
+func (o *PluginRegistryOptions) applyDefaultsAndValidate(entries map[string]discovery.PluginEntry) error {
+	if o.CheckInterval <= 0 {
+		return errors.New("registry check interval should be greater than 0")
+	}
+	if o.MaxTotalProcesses <= 0 {
+		return errors.New("maxTotalProcesses should be greater than 0")
+	}
+
+	o.Pool.trySetDefault()
+	if err := o.Pool.Validate(); err != nil {
+		return fmt.Errorf("invalid pool config: %w", err)
+	}
+	for name := range o.Overrides {
+		cfg := o.poolConfig(name)
+		cfg.trySetDefault()
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid pool config of plugin %s: %w", name, err)
+		}
+	}
+
+	remaining := o.MaxTotalProcesses
+	for name := range entries {
+		maxProcesses := o.poolConfig(name).MaxProcesses
+		if maxProcesses > remaining {
+			return fmt.Errorf("sum of local plugin pool capacities exceeds maxTotalProcesses %d",
+				o.MaxTotalProcesses)
+		}
+		remaining -= maxProcesses
+	}
+	return nil
 }
 
 // PluginRegistry manages process pools for all enabled local Terraform plugins on this replica.
@@ -74,20 +107,8 @@ func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.Plugi
 	if dataCli == nil {
 		return nil, errors.New("data service client should not be nil")
 	}
-	if opts.CheckInterval <= 0 {
-		return nil, errors.New("registry check interval should be greater than 0")
-	}
-
-	opts.Pool.trySetDefault()
-	if err := opts.Pool.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pool config: %w", err)
-	}
-	for name := range opts.Overrides {
-		cfg := opts.poolConfig(name)
-		cfg.trySetDefault()
-		if err := cfg.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid pool config of plugin %s: %w", name, err)
-		}
+	if err := opts.applyDefaultsAndValidate(entries); err != nil {
+		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

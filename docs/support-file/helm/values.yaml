@@ -402,40 +402,46 @@ hcservice:
       versionCheckIntervalSeconds: 60
       # 运行期版本检查连续落后多少个周期后退出
       versionCheckThreshold: 3
-      ## tf_provider 插件进程池，每个 tf 插件一个池，目前所有池使用以下参数，后续可能按插件类型差异化配置。
+      ## tf_provider 插件进程池，每个本地插件一个池。
       ## 池内不排队：没有可用进程时请求立即返回池忙。
-      ## 除 enabled 外，值为 0 表示使用进程池包内默认值
-      ##
       pool:
-        # 是否启用，默认关闭：不创建池，也不拉起任何插件进程
-        enabled: false
+        # 设置为 false 可禁用 Terraform 插件进程池。
+        enabled: true
+        # 副本进程预算，按容器内存调整；本地插件各池覆盖后的 maxProcesses 总和不得超过此值。
+        maxTotalProcesses: 30
         # 单个插件池的进程数上限
         maxProcesses: 4
         # 单个进程同时服务的 lease 数
         maxLeasesPerProcess: 4
-        # 保持的最少空闲进程数，回收只处理超出该值的部分
-        minIdleProcesses: 2
         # 一次拉起插件进程的超时（秒）
         startTimeoutSeconds: 30
         # 一次 ConfigureProvider 的超时（秒）
         configureTimeoutSeconds: 30
         # 空闲超过该时长的进程才可能被回收（秒）
         idleReclaimSeconds: 600
-        # 一次配置可被复用的时长（秒），须短于云凭证有效期
-        maxConfigAgeSeconds: 1800
+        # 跨实例置换和请求触发的腾位允许处理的最小进程年龄（秒）。
+        minProcessAgeSeconds: 10
+        # 已绑定进程的轮转年龄，未计入随机抖动（秒）。
+        maxProcessAgeSeconds: 28800
+        # 每池预热的未绑定进程下限，0 表示不主动预热。
+        minUnbindProcesses: 1
+        # 停止进程前等待在途 RPC 排空的最长时间（秒）。
+        graceCloseTimeoutSeconds: 10
+        # 探活连续超时达到此次数后关闭进程。
+        healthCheckFailLimit: 3
+        # 腾位名额占当前已占槽进程数的比例，0 禁用请求触发的腾位。
+        drainRatio: 0.33
         # 池内巡检周期（秒）
-        checkIntervalSeconds: 30
+        poolCheckIntervalSeconds: 30
         # 按已启用插件建池、关池的检查周期（秒）
         registryCheckIntervalSeconds: 5
-        # 按插件名覆盖进程数上限、单进程并发数、空闲下限，0 或不写表示沿用上面的值。
-        # 覆盖后的组合必须合法：某插件的 maxProcesses 小于默认的 minIdleProcesses 时，需同时覆盖该插件的
-        # minIdleProcesses，否则 hc-service 启动失败。示例：
+        # 按插件名覆盖。minUnbindProcesses 可显式设为 0，其余字段为 0 或不填时继承默认值。示例：
         # plugins:
         #   tencentcloud:
         #     maxProcesses: 6
         #   alicloud:
         #     maxProcesses: 2
-        #     minIdleProcesses: 1
+        #     minUnbindProcesses: 1
         #     maxLeasesPerProcess: 80
         plugins: {}
     # http 插件配置

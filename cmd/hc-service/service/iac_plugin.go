@@ -177,9 +177,10 @@ func newPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.Plugi
 	}
 
 	registry, err := pool.NewPluginRegistry(dataCli, entries, pool.PluginRegistryOptions{
-		Pool:          toPoolConfig(cfg),
-		Overrides:     toPoolOverrides(cfg.Plugins),
-		CheckInterval: time.Duration(cfg.RegistryCheckIntervalSeconds) * time.Second,
+		Pool:              toPoolConfig(cfg),
+		Overrides:         toPoolOverrides(cfg.Plugins),
+		CheckInterval:     time.Duration(cfg.RegistryCheckIntervalSeconds) * time.Second,
+		MaxTotalProcesses: cfg.MaxTotalProcesses,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("new plugin pool registry failed, err: %v", err)
@@ -194,12 +195,17 @@ func toPoolConfig(cfg cc.IaCPluginPoolConfig) pool.PoolConfig {
 	return pool.PoolConfig{
 		MaxProcesses:        cfg.MaxProcesses,
 		MaxLeasesPerProcess: cfg.MaxLeasesPerProcess,
-		MinIdleProcesses:    cfg.MinIdleProcesses,
 		StartTimeout:        seconds(cfg.StartTimeoutSeconds),
 		ConfigureTimeout:    seconds(cfg.ConfigureTimeoutSeconds),
 		IdleReclaimTimeout:  seconds(cfg.IdleReclaimSeconds),
-		MaxConfigAge:        seconds(cfg.MaxConfigAgeSeconds),
-		PoolCheckInterval:   seconds(cfg.CheckIntervalSeconds),
+		PoolCheckInterval:   seconds(cfg.PoolCheckIntervalSeconds),
+
+		MinUnbindProcesses:   cfg.MinUnbindProcesses,
+		MinProcessAge:        seconds(cfg.MinProcessAgeSeconds),
+		MaxProcessAge:        seconds(cfg.MaxProcessAgeSeconds),
+		GraceCloseTimeout:    seconds(cfg.GraceCloseTimeoutSeconds),
+		HealthCheckFailLimit: cfg.HealthCheckFailLimit,
+		DrainRatio:           cvt.PtrToVal(cfg.DrainRatio),
 	}
 }
 
@@ -210,7 +216,7 @@ func toPoolOverrides(plugins map[string]cc.IaCPluginPoolOverride) map[string]poo
 		overrides[name] = pool.PoolOverride{
 			MaxProcesses:        o.MaxProcesses,
 			MaxLeasesPerProcess: o.MaxLeasesPerProcess,
-			MinIdleProcesses:    o.MinIdleProcesses,
+			MinUnbindProcesses:  o.MinUnbindProcesses,
 		}
 	}
 	return overrides

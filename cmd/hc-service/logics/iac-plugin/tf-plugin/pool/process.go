@@ -51,10 +51,6 @@ func (b *binding) logKey() string {
 	return b.identity
 }
 
-func (b *binding) valid(now time.Time, maxAge time.Duration) bool {
-	return b != nil && !b.boundAt.IsZero() && now.Before(b.boundAt.Add(maxAge))
-}
-
 // prepare signals completion of a process start/configure operation.
 type prepare struct {
 	done     chan struct{}
@@ -68,9 +64,11 @@ func newPrepare(deadline time.Time) *prepare {
 
 // pluginProcess represents a managed plugin process in the pool, guarded by poolLock.
 type pluginProcess struct {
-	id        uint64
-	state     procState
-	binding   *binding
+	id      uint64
+	state   procState
+	binding *binding
+	// claimed excludes previously assigned processes from prewarm counts, even after binding is cleared.
+	claimed   bool
 	inflight  int
 	draining  bool
 	prep      *prepare
@@ -81,4 +79,8 @@ type pluginProcess struct {
 
 func (proc *pluginProcess) idle() bool {
 	return proc.state == stateRunning && proc.inflight == 0 && !proc.draining
+}
+
+func (proc *pluginProcess) unbound() bool {
+	return !proc.claimed && (proc.state == stateStarting || proc.state == stateRunning)
 }

@@ -28,26 +28,29 @@ import (
 	"time"
 
 	"hcm/pkg/criteria/constant"
+	cvt "hcm/pkg/tools/converter"
 )
 
 // PoolConfig defines plugin process pool configuration.
 type PoolConfig struct {
 	MaxProcesses        int
 	MaxLeasesPerProcess int
-	MinIdleProcesses    int
 	StartTimeout        time.Duration
 	ConfigureTimeout    time.Duration
 	IdleReclaimTimeout  time.Duration
-	MaxConfigAge        time.Duration
 	PoolCheckInterval   time.Duration
+
+	MinUnbindProcesses   int
+	MinProcessAge        time.Duration
+	MaxProcessAge        time.Duration
+	GraceCloseTimeout    time.Duration
+	HealthCheckFailLimit int
+	DrainRatio           float64
 }
 
 func (c *PoolConfig) trySetDefault() {
 	if c.MaxLeasesPerProcess == 0 {
 		c.MaxLeasesPerProcess = constant.DefaultTFPluginPoolMaxLeasesPerProcess
-	}
-	if c.MinIdleProcesses == 0 {
-		c.MinIdleProcesses = constant.DefaultTFPluginPoolMinIdleProcesses
 	}
 	if c.StartTimeout == 0 {
 		c.StartTimeout = constant.DefaultTFPluginPoolStartTimeout
@@ -58,11 +61,20 @@ func (c *PoolConfig) trySetDefault() {
 	if c.IdleReclaimTimeout == 0 {
 		c.IdleReclaimTimeout = constant.DefaultTFPluginPoolIdleReclaimTimeout
 	}
-	if c.MaxConfigAge == 0 {
-		c.MaxConfigAge = constant.DefaultTFPluginPoolMaxConfigAge
-	}
 	if c.PoolCheckInterval == 0 {
 		c.PoolCheckInterval = constant.DefaultTFPluginPoolCheckInterval
+	}
+	if c.MinProcessAge == 0 {
+		c.MinProcessAge = constant.DefaultTFPluginPoolMinProcessAge
+	}
+	if c.MaxProcessAge == 0 {
+		c.MaxProcessAge = constant.DefaultTFPluginPoolMaxProcessAge
+	}
+	if c.GraceCloseTimeout == 0 {
+		c.GraceCloseTimeout = constant.DefaultTFPluginPoolGraceCloseTimeout
+	}
+	if c.HealthCheckFailLimit == 0 {
+		c.HealthCheckFailLimit = constant.DefaultTFPluginPoolHealthCheckFailLimit
 	}
 }
 
@@ -74,12 +86,20 @@ func (c PoolConfig) Validate() error {
 	if c.MaxLeasesPerProcess <= 0 {
 		return errors.New("maxLeasesPerProcess should be greater than 0")
 	}
-	if c.MinIdleProcesses < 0 || c.MinIdleProcesses > c.MaxProcesses {
-		return errors.New("minIdleProcesses should be between 0 and maxProcesses")
+	if c.MinUnbindProcesses < 0 || c.MinUnbindProcesses > c.MaxProcesses {
+		return errors.New("minUnbindProcesses should be between 0 and maxProcesses")
 	}
-	if c.StartTimeout <= 0 || c.ConfigureTimeout <= 0 || c.IdleReclaimTimeout <= 0 || c.MaxConfigAge <= 0 ||
-		c.PoolCheckInterval <= 0 {
+	if c.StartTimeout <= 0 || c.ConfigureTimeout <= 0 || c.IdleReclaimTimeout <= 0 || c.PoolCheckInterval <= 0 {
 		return errors.New("timeouts and intervals should be greater than 0")
+	}
+	if c.MinProcessAge <= 0 || c.MaxProcessAge <= 0 || c.GraceCloseTimeout <= 0 {
+		return errors.New("minProcessAge, maxProcessAge and graceCloseTimeout should be greater than 0")
+	}
+	if c.HealthCheckFailLimit <= 0 {
+		return errors.New("healthCheckFailLimit should be greater than 0")
+	}
+	if !(c.DrainRatio >= 0 && c.DrainRatio <= 1) {
+		return errors.New("drainRatio should be in [0, 1]")
 	}
 	return nil
 }
@@ -88,10 +108,10 @@ func (c PoolConfig) Validate() error {
 type PoolOverride struct {
 	MaxProcesses        int
 	MaxLeasesPerProcess int
-	MinIdleProcesses    int
+	MinUnbindProcesses  *int
 }
 
-// Override applies non-zero fields of o onto c.
+// Override applies non-zero fields and an explicitly set MinUnbindProcesses.
 func (c PoolConfig) Override(o PoolOverride) PoolConfig {
 	if o.MaxProcesses != 0 {
 		c.MaxProcesses = o.MaxProcesses
@@ -99,13 +119,16 @@ func (c PoolConfig) Override(o PoolOverride) PoolConfig {
 	if o.MaxLeasesPerProcess != 0 {
 		c.MaxLeasesPerProcess = o.MaxLeasesPerProcess
 	}
-	if o.MinIdleProcesses != 0 {
-		c.MinIdleProcesses = o.MinIdleProcesses
+	if o.MinUnbindProcesses != nil {
+		c.MinUnbindProcesses = cvt.PtrToVal(o.MinUnbindProcesses)
 	}
 	return c
 }
 
 func (c PoolConfig) drainLimit() int {
+	if c.DrainRatio == 0 {
+		return 0
+	}
 	return max(1, c.MaxProcesses/2)
 }
 

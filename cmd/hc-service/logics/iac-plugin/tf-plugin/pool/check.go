@@ -85,7 +85,7 @@ func (p *PluginPool) checkOnce() {
 		}
 	}
 
-	p.reconcileIdleLocked(p.now())
+	p.recycleIdleLocked(p.now())
 }
 
 func (p *PluginPool) processesWithManager() []*pluginProcess {
@@ -105,34 +105,32 @@ func (p *PluginPool) processesWithManager() []*pluginProcess {
 	return procs
 }
 
-// reconcileIdleLocked 让池内活跃进程数向 MinIdleProcesses 对齐：少了补建，多了回收空闲超时的。
-//
-// 活跃进程指未进入 closing 的进程（包含 running、configuring、starting），无论是否正在处理请求；
-// 只要活跃进程数已达到 MinIdleProcesses 就不再额外补建。回收只处理超出下限的部分且仅回收空闲超时进程，
-// 空闲最久的先回收，保证回收后活跃进程数不低于下限。
-func (p *PluginPool) reconcileIdleLocked(now time.Time) {
-	active := 0
+// recycleIdleLocked 回收超时空闲进程，并为尚未被认领的进程保底。
+func (p *PluginPool) recycleIdleLocked(now time.Time) {
+	unbound := 0
 	var expired []*pluginProcess
 	for _, proc := range p.procs {
-		if proc.state != stateClosing {
-			active++
+		if proc.unbound() {
+			unbound++
 		}
 		if proc.idle() && now.Sub(proc.idleSince) >= p.cfg.IdleReclaimTimeout {
 			expired = append(expired, proc)
 		}
 	}
 
-	if active < p.cfg.MinIdleProcesses {
-		n := min(p.cfg.MinIdleProcesses-active, p.cfg.MaxProcesses-len(p.procs))
-		for i := 0; i < n; i++ {
-			p.startCreateLocked(nil)
+	slices.SortFunc(expired, compareIdle)
+	for _, proc := range expired {
+		if proc.unbound() {
+			if unbound <= p.cfg.MinUnbindProcesses {
+				continue
+			}
+			unbound--
 		}
-		return
+		p.closeProcessLocked(proc)
 	}
 
-	slices.SortFunc(expired, compareIdle)
-	n := min(active-p.cfg.MinIdleProcesses, len(expired))
-	for _, proc := range expired[:n] {
-		p.closeProcessLocked(proc)
+	n := min(p.cfg.MinUnbindProcesses-unbound, p.cfg.MaxProcesses-len(p.procs))
+	for i := 0; i < n; i++ {
+		p.startCreateLocked(nil)
 	}
 }

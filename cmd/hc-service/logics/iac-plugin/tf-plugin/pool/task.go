@@ -35,7 +35,7 @@ import (
 
 func (p *PluginPool) startCreateLocked(target *binding) *pluginProcess {
 	p.procSeq++
-	proc := &pluginProcess{id: p.procSeq, state: stateStarting, binding: target}
+	proc := &pluginProcess{id: p.procSeq, state: stateStarting, binding: target, claimed: target != nil}
 	p.procs[proc.id] = proc
 	if target != nil {
 		proc.prep = newPrepare(p.now().Add(p.cfg.StartTimeout + p.cfg.ConfigureTimeout))
@@ -48,6 +48,7 @@ func (p *PluginPool) startCreateLocked(target *binding) *pluginProcess {
 
 func (p *PluginPool) startConfigureLocked(proc *pluginProcess, target *binding) {
 	proc.binding = target
+	proc.claimed = true
 	proc.state = stateConfiguring
 	proc.prep = newPrepare(p.now().Add(p.cfg.ConfigureTimeout))
 	p.wg.Add(1)

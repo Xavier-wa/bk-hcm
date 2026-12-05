@@ -30,6 +30,7 @@ import (
 	dsset "hcm/pkg/client/data-service"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/kit"
+	cvt "hcm/pkg/tools/converter"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,8 +101,9 @@ func newTestPluginRegistry(t *testing.T) *PluginRegistry {
 		"tcloud": {PluginName: "tcloud", PluginVersion: "1.0.0", ExecPath: "/bin/fake"},
 	}
 	r, err := NewPluginRegistry(&dsset.Client{}, entries, PluginRegistryOptions{
-		Pool:          PoolConfig{MaxProcesses: 2},
-		CheckInterval: time.Hour,
+		Pool:              PoolConfig{MaxProcesses: 2},
+		CheckInterval:     time.Hour,
+		MaxTotalProcesses: 2,
 	})
 	require.NoError(t, err)
 
@@ -123,15 +125,15 @@ func TestPluginRegistrySyncAfterClose(t *testing.T) {
 // TestNewPluginRegistryRejectsInvalidConfig 池参数不合法时创建注册表就失败，服务据此拒绝启动，而不是等到建池时才发现。
 func TestNewPluginRegistryRejectsInvalidConfig(t *testing.T) {
 	cli := &dsset.Client{}
-	valid := PluginRegistryOptions{Pool: PoolConfig{MaxProcesses: 4}, CheckInterval: time.Second}
+	valid := PluginRegistryOptions{Pool: PoolConfig{MaxProcesses: 4}, CheckInterval: time.Second, MaxTotalProcesses: 4}
 
 	_, err := NewPluginRegistry(cli, nil, valid)
 	assert.NoError(t, err)
 
-	tooManyIdle := valid
-	tooManyIdle.Pool.MinIdleProcesses = 5
-	_, err = NewPluginRegistry(cli, nil, tooManyIdle)
-	assert.Error(t, err, "minIdleProcesses above maxProcesses")
+	tooManyUnbound := valid
+	tooManyUnbound.Pool.MinUnbindProcesses = 5
+	_, err = NewPluginRegistry(cli, nil, tooManyUnbound)
+	assert.ErrorContains(t, err, "minUnbindProcesses")
 
 	noInterval := valid
 	noInterval.CheckInterval = 0
@@ -141,36 +143,57 @@ func TestNewPluginRegistryRejectsInvalidConfig(t *testing.T) {
 	_, err = NewPluginRegistry(nil, nil, valid)
 	assert.Error(t, err, "data service client is required")
 
-	// 覆盖项叠加默认值后不合法（默认 minIdle 为 2，覆盖 maxProcesses 为 1）：启动时就失败。
 	badOverride := valid
+	badOverride.Pool.MinUnbindProcesses = 2
 	badOverride.Overrides = map[string]PoolOverride{"alicloud": {MaxProcesses: 1}}
 	_, err = NewPluginRegistry(cli, nil, badOverride)
 	assert.ErrorContains(t, err, "alicloud")
 
-	goodOverride := valid
-	goodOverride.Overrides = map[string]PoolOverride{"alicloud": {MaxProcesses: 1, MinIdleProcesses: 1}}
+	goodOverride := badOverride
+	goodOverride.Overrides = map[string]PoolOverride{"alicloud": {MaxProcesses: 1, MinUnbindProcesses: cvt.ValToPtr(0)}}
 	_, err = NewPluginRegistry(cli, nil, goodOverride)
 	assert.NoError(t, err)
 }
 
-// TestPluginPoolConfig 按插件名取池参数：有覆盖项的叠加到默认值上，没有的用默认值；覆盖项为 0 的项沿用默认值。
+func TestNewPluginRegistryMaxTotalProcesses(t *testing.T) {
+	entries := map[string]discovery.PluginEntry{
+		"tencentcloud": {PluginName: "tencentcloud"},
+		"alicloud":     {PluginName: "alicloud"},
+	}
+	opts := PluginRegistryOptions{
+		Pool:              PoolConfig{MaxProcesses: 4},
+		Overrides:         map[string]PoolOverride{"undeployed": {MaxProcesses: 8}},
+		CheckInterval:     time.Second,
+		MaxTotalProcesses: 8,
+	}
+	cli := &dsset.Client{}
+	r, err := NewPluginRegistry(cli, entries, opts)
+	require.NoError(t, err)
+	require.NoError(t, r.Close(context.Background()))
+
+	opts.Overrides["tencentcloud"] = PoolOverride{MaxProcesses: 6}
+	_, err = NewPluginRegistry(cli, entries, opts)
+	assert.ErrorContains(t, err, "exceeds maxTotalProcesses 8")
+}
+
+// TestPluginPoolConfig verifies per-plugin overrides.
 func TestPluginPoolConfig(t *testing.T) {
 	opts := PluginRegistryOptions{
-		Pool: PoolConfig{MaxProcesses: 4, MaxLeasesPerProcess: 4, MinIdleProcesses: 2, ConfigureTimeout: time.Minute},
+		Pool: PoolConfig{MaxProcesses: 4, MaxLeasesPerProcess: 4, MinUnbindProcesses: 2, ConfigureTimeout: time.Minute},
 		Overrides: map[string]PoolOverride{
 			"tencentcloud": {MaxProcesses: 6},
-			"alicloud":     {MaxProcesses: 2, MinIdleProcesses: 1, MaxLeasesPerProcess: 8},
+			"alicloud":     {MaxProcesses: 2, MinUnbindProcesses: cvt.ValToPtr(1), MaxLeasesPerProcess: 8},
 		},
 	}
 
 	tencent := opts.poolConfig("tencentcloud")
 	assert.Equal(t, 6, tencent.MaxProcesses)
 	assert.Equal(t, 4, tencent.MaxLeasesPerProcess, "unset item keeps the default")
-	assert.Equal(t, 2, tencent.MinIdleProcesses)
+	assert.Equal(t, 2, tencent.MinUnbindProcesses)
 	assert.Equal(t, time.Minute, tencent.ConfigureTimeout, "items that cannot be overridden stay the same")
 
 	ali := opts.poolConfig("alicloud")
-	assert.Equal(t, PoolConfig{MaxProcesses: 2, MaxLeasesPerProcess: 8, MinIdleProcesses: 1,
+	assert.Equal(t, PoolConfig{MaxProcesses: 2, MaxLeasesPerProcess: 8, MinUnbindProcesses: 1,
 		ConfigureTimeout: time.Minute}, ali)
 
 	assert.Equal(t, opts.Pool, opts.poolConfig("other"), "plugin without override uses the default")
