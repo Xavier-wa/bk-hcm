@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/dal/table"
 	"hcm/pkg/dal/table/types"
 )
 
@@ -144,5 +145,58 @@ func TestIacStateTable_ValidateAndJsonFieldIsNull(t *testing.T) {
 	}
 	if err := upd.UpdateValidate(); err != nil {
 		t.Fatalf("expected valid state update with null current, got err: %v", err)
+	}
+}
+
+func TestIacRunTable_Validate(t *testing.T) {
+	if err := table.IacRunTable.Validate(); err != nil {
+		t.Fatalf("expected iac_run table name to be valid, got err: %v", err)
+	}
+	cfg, ok := table.TableMap[table.IacRunTable]
+	if !ok || cfg.EnableTenant {
+		t.Fatalf("expected IacRunTable registered without tenant, ok=%v cfg=%+v", ok, cfg)
+	}
+
+	graph := types.JsonField(`[{"id":"1"}]`)
+	valid := IacRunTable{
+		BkBizID:     213,
+		RepoID:      "repo-1",
+		SpecID:      "spec-1",
+		SpecVersion: "v1",
+		Mode:        enumor.RunModePlanAndApply,
+		Phase:       enumor.RunPhasePlanBuilding,
+		PlanGraph:   &graph,
+		Creator:     "admin",
+		Reviser:     "admin",
+	}
+	if err := valid.InsertValidate(); err != nil {
+		t.Fatalf("expected valid run insert, got err: %v", err)
+	}
+
+	badMode := valid
+	badMode.Mode = "draft"
+	if err := badMode.InsertValidate(); err == nil {
+		t.Fatal("expected invalid mode to fail insert validate")
+	}
+
+	withID := valid
+	withID.ID = "run-1"
+	if err := withID.InsertValidate(); err == nil {
+		t.Fatal("expected preset id to fail insert validate")
+	}
+
+	nullGraph := types.JsonField("null")
+	upd := IacRunTable{
+		PlanGraph: &nullGraph,
+		Reviser:   "admin",
+	}
+	if err := upd.UpdateValidate(); err != nil {
+		t.Fatalf("expected valid run update with null plan_graph, got err: %v", err)
+	}
+
+	immutable := upd
+	immutable.RepoID = "repo-1"
+	if err := immutable.UpdateValidate(); err == nil {
+		t.Fatal("expected repository_id update to fail")
 	}
 }

@@ -59,3 +59,18 @@ func TestIacStateKind_Validate(t *testing.T) {
 		t.Fatal("expected invalid state kind to fail validation")
 	}
 }
+
+func TestIacStateKind_ToBlockKind(t *testing.T) {
+	if kind, ok := IacStateKindResource.ToBlockKind(); !ok || kind != BlockKindResource {
+		t.Fatalf("expected (%q, true), got (%q, %v)", BlockKindResource, kind, ok)
+	}
+	if kind, ok := IacStateKindData.ToBlockKind(); !ok || kind != BlockKindData {
+		t.Fatalf("expected (%q, true), got (%q, %v)", BlockKindData, kind, ok)
+	}
+	if kind, ok := IacStateKind("import").ToBlockKind(); ok || kind != "" {
+		t.Fatalf("expected (\"\", false), got (%q, %v)", kind, ok)
+	}
+	if kind, ok := IacStateKind("").ToBlockKind(); ok || kind != "" {
+		t.Fatalf("expected (\"\", false), got (%q, %v)", kind, ok)
+	}
+}
