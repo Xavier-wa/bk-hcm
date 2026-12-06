@@ -43,8 +43,8 @@ import (
 )
 
 func TestPlanEnumsValidate(t *testing.T) {
-	require.NoError(t, enumor.FlowIacPlan.Validate())
-	require.NoError(t, enumor.ActionIacPlanNode.Validate())
+	require.NoError(t, enumor.FlowIaCPlan.Validate())
+	require.NoError(t, enumor.ActionIaCPlanNode.Validate())
 	require.NoError(t, enumor.TaskManagementResIac.Validate())
 	require.Equal(t, enumor.TaskOperation("iac_plan"), enumor.TaskIacPlan)
 }
@@ -111,10 +111,10 @@ func TestSubmitPlanFlowSuccess(t *testing.T) {
 
 	flowReq := srv.Calls[5].Req.(*apits.AddCustomFlowReq)
 	require.True(t, flowReq.IsInitState)
-	require.Equal(t, enumor.FlowIacPlan, flowReq.Name)
+	require.Equal(t, enumor.FlowIaCPlan, flowReq.Name)
 	require.Len(t, flowReq.Tasks, 2)
 	require.Equal(t, action.ActIDType("1"), flowReq.Tasks[0].ActionID)
-	require.Equal(t, enumor.ActionIacPlanNode, flowReq.Tasks[0].ActionName)
+	require.Equal(t, enumor.ActionIaCPlanNode, flowReq.Tasks[0].ActionName)
 	require.Empty(t, flowReq.Tasks[0].DependOn)
 	require.Equal(t, []action.ActIDType{"1"}, flowReq.Tasks[1].DependOn)
 

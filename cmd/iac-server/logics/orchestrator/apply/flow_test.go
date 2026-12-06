@@ -42,8 +42,8 @@ import (
 )
 
 func TestApplyEnumsValidate(t *testing.T) {
-	require.NoError(t, enumor.FlowIacApply.Validate())
-	require.NoError(t, enumor.ActionIacApplyNode.Validate())
+	require.NoError(t, enumor.FlowIaCApply.Validate())
+	require.NoError(t, enumor.ActionIaCApplyNode.Validate())
 	require.Equal(t, enumor.TaskOperation("iac_apply"), enumor.TaskIacApply)
 }
 
@@ -150,10 +150,10 @@ func TestSubmitApplyFlowSuccess(t *testing.T) {
 
 	flowReq := srv.Calls[5].Req.(*apits.AddCustomFlowReq)
 	require.True(t, flowReq.IsInitState)
-	require.Equal(t, enumor.FlowIacApply, flowReq.Name)
+	require.Equal(t, enumor.FlowIaCApply, flowReq.Name)
 	require.Len(t, flowReq.Tasks, 2)
 	require.Equal(t, action.ActIDType("1"), flowReq.Tasks[0].ActionID)
-	require.Equal(t, enumor.ActionIacApplyNode, flowReq.Tasks[0].ActionName)
+	require.Equal(t, enumor.ActionIaCApplyNode, flowReq.Tasks[0].ActionName)
 	require.Empty(t, flowReq.Tasks[0].DependOn)
 	require.Equal(t, []action.ActIDType{"1"}, flowReq.Tasks[1].DependOn)
 
@@ -345,7 +345,7 @@ func TestSubmitApplyFlowIdempotentRetryFromCheckpoints(t *testing.T) {
 		}
 		srv.Flows["flow-old"] = &coreasync.AsyncFlow{
 			ID:    "flow-old",
-			Name:  enumor.FlowIacApply,
+			Name:  enumor.FlowIaCApply,
 			State: enumor.FlowInit,
 		}
 
@@ -364,7 +364,7 @@ func TestSubmitApplyFlowIdempotentRetryFromCheckpoints(t *testing.T) {
 		srv.Run.ApplyFlowID = "flow-1"
 		srv.Flows["flow-1"] = &coreasync.AsyncFlow{
 			ID:    "flow-1",
-			Name:  enumor.FlowIacApply,
+			Name:  enumor.FlowIaCApply,
 			State: enumor.FlowInit,
 		}
 

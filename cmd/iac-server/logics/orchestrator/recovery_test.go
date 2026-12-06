@@ -85,7 +85,7 @@ func TestRecovery_SixStageCheckpoints(t *testing.T) {
 	t.Run("plan_running pushes FlowInit->FlowPending and waits without duplicate submit", func(t *testing.T) {
 		initTestIacSetting(false, 8)
 		stub := flowtest.NewMultiServer(t)
-		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-plan-1", Name: enumor.FlowIacPlan, State: enumor.FlowInit}, nil)
+		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-plan-1", Name: enumor.FlowIaCPlan, State: enumor.FlowInit}, nil)
 		stub.AddRun(coreiac.Run{
 			ID: "run-pr", BkBizID: 100, RepoID: "repo-1", SpecID: "spec-1", SpecVersion: "v1",
 			Mode: enumor.RunModePlanAndApply, Phase: enumor.RunPhasePlanRunning,
@@ -114,9 +114,9 @@ func TestRecovery_SixStageCheckpoints(t *testing.T) {
 		param := plan.PlanNodeTaskParam{
 			BlockID: blk.BlockID, Kind: enumor.BlockKindResource, Block: blk, TaskDetailID: "td-1",
 		}
-		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-plan-done", Name: enumor.FlowIacPlan, State: enumor.FlowSuccess},
+		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-plan-done", Name: enumor.FlowIaCPlan, State: enumor.FlowSuccess},
 			[]coreasync.AsyncFlowTask{{
-				ID: "task-1", FlowID: "flow-plan-done", ActionID: "1", ActionName: enumor.ActionIacPlanNode,
+				ID: "task-1", FlowID: "flow-plan-done", ActionID: "1", ActionName: enumor.ActionIaCPlanNode,
 				Params: tabletypes.JsonField(flowtest.MustJSON(t, param)), State: enumor.TaskSuccess,
 			}})
 		records := []plan.PlanRecord{{BlockID: blk.BlockID, Kind: enumor.BlockKindResource, Action: enumor.ApplyActionCreate}}
@@ -169,7 +169,7 @@ func TestRecovery_SixStageCheckpoints(t *testing.T) {
 		initTestIacSetting(false, 8)
 		stub := flowtest.NewMultiServer(t)
 		stub.AddManagement(coretask.Management{ID: "tm-apply-1", State: enumor.TaskManagementRunning})
-		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-apply-1", Name: enumor.FlowIacApply, State: enumor.FlowInit}, nil)
+		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-apply-1", Name: enumor.FlowIaCApply, State: enumor.FlowInit}, nil)
 		stub.AddRun(coreiac.Run{
 			ID: "run-ar", BkBizID: 100, RepoID: "repo-1", SpecID: "spec-1", SpecVersion: "v1",
 			Mode: enumor.RunModePlanAndApply, Phase: enumor.RunPhaseApplyRunning,

@@ -157,7 +157,7 @@ func TestOrchestrator_PlanOnlySuccessNoApply(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, enumor.RunPhaseSucceeded, run.Phase)
 	require.Empty(t, run.ApplyFlowID)
-	require.Empty(t, stub.FlowsByName(enumor.FlowIacApply))
+	require.Empty(t, stub.FlowsByName(enumor.FlowIaCApply))
 
 	var records []plan.PlanRecord
 	require.NoError(t, json.Unmarshal(run.PlanResults, &records))
@@ -198,7 +198,7 @@ func TestOrchestrator_PlanAndApplyPlanFailedBlocksApply(t *testing.T) {
 	require.Contains(t, run.Reason, "stage=plan")
 	require.NotContains(t, run.Reason, "topsecret")
 	require.Empty(t, run.ApplyFlowID)
-	require.Empty(t, stub.FlowsByName(enumor.FlowIacApply))
+	require.Empty(t, stub.FlowsByName(enumor.FlowIaCApply))
 	require.Equal(t, 0, stub.CountCalls("task.list"))
 
 	mgmt, _ := stub.GetManagement(resp.PlanTaskManagementID)
@@ -237,7 +237,7 @@ func TestOrchestrator_AllNoOpSkipsApplyFlow(t *testing.T) {
 	require.Equal(t, enumor.RunPhaseSucceeded, run.Phase)
 	require.Equal(t, "[]", string(run.ApplyGraph))
 	require.Empty(t, run.ApplyFlowID)
-	require.Empty(t, stub.FlowsByName(enumor.FlowIacApply))
+	require.Empty(t, stub.FlowsByName(enumor.FlowIaCApply))
 
 	mgmt, _ := stub.GetManagement(resp.PlanTaskManagementID)
 	require.Equal(t, enumor.TaskManagementSuccess, mgmt.State)
@@ -280,7 +280,7 @@ func TestOrchestrator_PreventDestroySyncsPlanTaskManagementFailed(t *testing.T) 
 	run, _ := stub.GetRun(resp.RunID)
 	require.Equal(t, enumor.RunPhaseFailed, run.Phase)
 	require.Contains(t, run.Reason, "prevent destroy")
-	require.Empty(t, stub.FlowsByName(enumor.FlowIacApply))
+	require.Empty(t, stub.FlowsByName(enumor.FlowIaCApply))
 
 	mgmt, _ := stub.GetManagement(resp.PlanTaskManagementID)
 	require.Equal(t, enumor.TaskManagementFailed, mgmt.State)
@@ -308,8 +308,8 @@ func TestOrchestrator_EmptyPlanGraph(t *testing.T) {
 		require.NoError(t, orch.ProcessActiveRuns(kt))
 		run, _ := stub.GetRun(resp.RunID)
 		require.Equal(t, enumor.RunPhaseSucceeded, run.Phase)
-		require.Empty(t, stub.FlowsByName(enumor.FlowIacPlan))
-		require.Empty(t, stub.FlowsByName(enumor.FlowIacApply))
+		require.Empty(t, stub.FlowsByName(enumor.FlowIaCPlan))
+		require.Empty(t, stub.FlowsByName(enumor.FlowIaCApply))
 	})
 
 	t.Run("with historical deposed triggers destroy apply flow", func(t *testing.T) {
@@ -337,7 +337,7 @@ func TestOrchestrator_EmptyPlanGraph(t *testing.T) {
 		require.NoError(t, orch.ProcessActiveRuns(kt))
 		run, _ := stub.GetRun(resp.RunID)
 		require.Equal(t, enumor.RunPhaseApplyRunning, run.Phase)
-		require.Empty(t, stub.FlowsByName(enumor.FlowIacPlan))
+		require.Empty(t, stub.FlowsByName(enumor.FlowIaCPlan))
 
 		tasks := stub.GetFlowTasks(run.ApplyFlowID)
 		require.Len(t, tasks, 1)
@@ -461,7 +461,7 @@ func TestOrchestrator_ExecuteBuildPlanGraphFailedRecordsFailedRun(t *testing.T) 
 	require.True(t, ok)
 	require.Equal(t, enumor.RunPhaseFailed, run.Phase)
 	require.Contains(t, run.Reason, "tencentcloud_vpc.missing")
-	require.Empty(t, stub.FlowsByName(enumor.FlowIacPlan))
+	require.Empty(t, stub.FlowsByName(enumor.FlowIaCPlan))
 }
 
 // TestOrchestrate500Instances verifies >500-node mixed topology (creates, updates, CBD replaces,

@@ -57,27 +57,8 @@ func (a ApplyAction) Validate() error {
 	}
 }
 
-// ApplyOp is the operation of one apply-graph node.
-type ApplyOp string
-
-const (
-	// ApplyOpApply creates, updates, reads, or imports.
-	ApplyOpApply ApplyOp = "apply"
-	// ApplyOpDestroy destroys current or a deposed object.
-	ApplyOpDestroy ApplyOp = "destroy"
-	// ApplyOpForget removes an orphan data instance from state.
-	ApplyOpForget ApplyOp = "forget"
-)
-
-// Validate returns nil when the operation is apply, destroy, or forget.
-func (o ApplyOp) Validate() error {
-	switch o {
-	case ApplyOpApply, ApplyOpDestroy, ApplyOpForget:
-		return nil
-	default:
-		return fmt.Errorf("unsupported op: %s", o)
-	}
-}
+// ApplyOp is an alias of ApplyOpType representing the operation of one apply-graph node.
+type ApplyOp = ApplyOpType
 
 // Order returns the deterministic sort rank of the operation: apply < destroy < forget.
 func (o ApplyOp) Order() int {

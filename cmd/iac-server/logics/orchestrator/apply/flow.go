@@ -48,8 +48,8 @@ func NewApplyDispatcher(apiClient *client.ClientSet) *ApplyDispatcher {
 var applySubmitSpec = common.FlowSubmitSpec{
 	Stage:         "apply",
 	TaskOp:        enumor.TaskIacApply,
-	FlowName:      enumor.FlowIacApply,
-	ActionName:    enumor.ActionIacApplyNode,
+	FlowName:      enumor.FlowIaCApply,
+	ActionName:    enumor.ActionIaCApplyNode,
 	BuildingPhase: enumor.RunPhaseApplyBuilding,
 	RunningPhase:  enumor.RunPhaseApplyRunning,
 	GetFlowID: func(run *coreiac.Run) string {

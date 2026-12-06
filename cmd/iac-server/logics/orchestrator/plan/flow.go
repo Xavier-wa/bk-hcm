@@ -50,8 +50,8 @@ func NewPlanDispatcher(apiClient *client.ClientSet) *PlanDispatcher {
 var planSubmitSpec = common.FlowSubmitSpec{
 	Stage:         "plan",
 	TaskOp:        enumor.TaskIacPlan,
-	FlowName:      enumor.FlowIacPlan,
-	ActionName:    enumor.ActionIacPlanNode,
+	FlowName:      enumor.FlowIaCPlan,
+	ActionName:    enumor.ActionIaCPlanNode,
 	BuildingPhase: enumor.RunPhasePlanBuilding,
 	RunningPhase:  enumor.RunPhasePlanRunning,
 	GetFlowID: func(run *coreiac.Run) string {
