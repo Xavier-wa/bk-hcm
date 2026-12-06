@@ -27,6 +27,7 @@ import (
 	"hcm/cmd/iac-server/logics/orchestrator/common"
 	coreiac "hcm/pkg/api/core/iac"
 	iacapi "hcm/pkg/api/data-service/iac"
+	apits "hcm/pkg/api/task-server"
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/enumor"
 	tabletypes "hcm/pkg/dal/table/types"
@@ -136,8 +137,8 @@ func (d *PlanDispatcher) SubmitPlanFlow(kt *kit.Kit, runID string, bkBizID int64
 				BlockID: n.BlockID,
 				Kind:    n.Kind,
 			},
-			TaskParam: func(detailID string) any {
-				return &PlanNodeTaskParam{
+			TaskParam: func(_ *coreiac.Run, detailID string) any {
+				return &apits.PlanNodeTaskParam{
 					BlockID:      n.BlockID,
 					Kind:         n.Kind,
 					DependOn:     n.DependOn,

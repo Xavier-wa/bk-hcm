@@ -27,6 +27,7 @@ import (
 	"strconv"
 
 	coreasync "hcm/pkg/api/core/async"
+	apits "hcm/pkg/api/task-server"
 )
 
 // TranslateTaskResults converts task-server AsyncFlowTask rows into the PlanTaskResult map
@@ -73,7 +74,7 @@ func RestorePlanNodesFromTasks(tasks []coreasync.AsyncFlowTask) ([]PlanNode, err
 			return nil, fmt.Errorf("plan task params is empty: action_id=%s", task.ActionID)
 		}
 
-		var param PlanNodeTaskParam
+		var param apits.PlanNodeTaskParam
 		if err := json.Unmarshal(trimmed, &param); err != nil {
 			return nil, fmt.Errorf("decode plan task params failed: action_id=%s", task.ActionID)
 		}

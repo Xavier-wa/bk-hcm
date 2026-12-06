@@ -118,7 +118,7 @@ func TestSubmitPlanFlowSuccess(t *testing.T) {
 	require.Empty(t, flowReq.Tasks[0].DependOn)
 	require.Equal(t, []action.ActIDType{"1"}, flowReq.Tasks[1].DependOn)
 
-	var params PlanNodeTaskParam
+	var params apits.PlanNodeTaskParam
 	require.NoError(t, flowtest.Remarshal(flowReq.Tasks[1].Params, &params))
 	require.NoError(t, params.Validate())
 	require.Equal(t, "td-2", params.TaskDetailID)
@@ -127,7 +127,7 @@ func TestSubmitPlanFlowSuccess(t *testing.T) {
 	require.Equal(t, []string{"1"}, params.DependOn)
 	require.Equal(t, nodes[1].Block, params.Block)
 
-	var first PlanNodeTaskParam
+	var first apits.PlanNodeTaskParam
 	require.NoError(t, flowtest.Remarshal(flowReq.Tasks[0].Params, &first))
 	require.Empty(t, first.DependOn)
 	rawParams := string(flowtest.MustJSON(t, flowReq.Tasks[1].Params))

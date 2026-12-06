@@ -25,11 +25,11 @@ import (
 	"fmt"
 	"testing"
 
-	"hcm/cmd/iac-server/logics/orchestrator/apply"
 	"hcm/cmd/iac-server/logics/orchestrator/common"
 	"hcm/cmd/iac-server/logics/orchestrator/common/flowtest"
 	"hcm/cmd/iac-server/logics/orchestrator/plan"
 	coreiac "hcm/pkg/api/core/iac"
+	apits "hcm/pkg/api/task-server"
 	"hcm/pkg/cc"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
@@ -341,7 +341,7 @@ func TestOrchestrator_EmptyPlanGraph(t *testing.T) {
 
 		tasks := stub.GetFlowTasks(run.ApplyFlowID)
 		require.Len(t, tasks, 1)
-		var param apply.ApplyNodeTaskParam
+		var param apits.ApplyNodeTaskParam
 		require.NoError(t, json.Unmarshal([]byte(tasks[0].Params), &param))
 		require.Equal(t, enumor.ApplyOpDestroy, param.Op)
 		require.Equal(t, "d_prev", param.DeposedKey)
@@ -535,7 +535,7 @@ func TestOrchestrate500Instances(t *testing.T) {
 
 	planResults := make(map[string]coreiac.PlanNodeTaskResult, len(planTasks))
 	for _, task := range planTasks {
-		var p plan.PlanNodeTaskParam
+		var p apits.PlanNodeTaskParam
 		require.NoError(t, json.Unmarshal([]byte(task.Params), &p))
 		res := coreiac.PlanNodeTaskResult{
 			HasDiff:      converter.ValToPtr(true),

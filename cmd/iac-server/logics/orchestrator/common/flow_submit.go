@@ -78,10 +78,10 @@ type FlowSubmitResult struct {
 
 // FlowNodeSpec is the stage-agnostic representation of a single DAG node passed into FlowSubmitter.
 type FlowNodeSpec struct {
-	ID          string                    // monotonic flow-local action ID ("1", "2", ...), mapped to async_flow_task.action_id
-	DependOn    []string                  // direct predecessor action IDs, mapped to CustomFlowTask.DependOn
-	DetailParam any                       // stage-specific payload written to task_detail.param
-	TaskParam   func(detailID string) any // builds CustomFlowTask.Params once task_detail.id is allocated
+	ID          string                                       // monotonic flow-local action ID ("1", "2", ...), mapped to async_flow_task.action_id
+	DependOn    []string                                     // direct predecessor action IDs, mapped to CustomFlowTask.DependOn
+	DetailParam any                                          // stage-specific payload written to task_detail.param
+	TaskParam   func(run *coreiac.Run, detailID string) any  // builds CustomFlowTask.Params once task_detail.id is allocated
 }
 
 // FlowSubmitSpec parameterizes stage-specific enums, run-phase boundaries, and iac_run field
@@ -180,7 +180,7 @@ func (s *FlowSubmitter) Submit(kt *kit.Kit, runID string, bkBizID int64, rawGrap
 		return nil, s.failSubmit(kt, runID, taskID, "", err)
 	}
 
-	flowID, err := s.createCustomFlow(kt, spec.FlowName, spec.ActionName, nodes, detailIDs)
+	flowID, err := s.createCustomFlow(kt, run, spec.FlowName, spec.ActionName, nodes, detailIDs)
 	if err != nil {
 		logs.Errorf("submit %s flow create custom flow failed, run_id: %s, task_id: %s, err: %v, rid: %s",
 			spec.Stage, runID, taskID, err, kt.Rid)
@@ -417,8 +417,8 @@ func (s *FlowSubmitter) createTaskDetails(kt *kit.Kit, bkBizID int64, taskID str
 
 // createCustomFlow submits the DAG as an init-state custom flow so tasks cannot be scheduled
 // until task_management, task_detail, and iac_run all reference the new flow_id.
-func (s *FlowSubmitter) createCustomFlow(kt *kit.Kit, flowName enumor.FlowName, actionName enumor.ActionName,
-	nodes []FlowNodeSpec, detailIDs []string) (string, error) {
+func (s *FlowSubmitter) createCustomFlow(kt *kit.Kit, run *coreiac.Run, flowName enumor.FlowName,
+	actionName enumor.ActionName, nodes []FlowNodeSpec, detailIDs []string) (string, error) {
 
 	tasks := make([]apits.CustomFlowTask, 0, len(nodes))
 	for i, node := range nodes {
@@ -429,7 +429,7 @@ func (s *FlowSubmitter) createCustomFlow(kt *kit.Kit, flowName enumor.FlowName, 
 			ActionID:   action.ActIDType(node.ID),
 			ActionName: actionName,
 			DependOn:   deps,
-			Params:     node.TaskParam(detailIDs[i]),
+			Params:     node.TaskParam(run, detailIDs[i]),
 		})
 	}
 	req := &apits.AddCustomFlowReq{

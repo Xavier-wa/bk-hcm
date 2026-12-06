@@ -302,6 +302,7 @@ func (b *applyGraphBuilder) addPlannedNodes(rec plan.PlanRecord, pn *plan.PlanNo
 		}
 		applyNode := base
 		applyNode.op = enumor.ApplyOpApply
+		applyNode.prior = nil
 		return b.pushVertex(inst, applyNode, "apply")
 	case enumor.ApplyActionCreateThenDelete:
 		if b.in.RunID == "" {
@@ -314,7 +315,7 @@ func (b *applyGraphBuilder) addPlannedNodes(rec plan.PlanRecord, pn *plan.PlanNo
 		// iacstate.StateManager.RemoveDestroyedState to delete deposed[deposedKey].
 		// Reject reuse of an existing deposed key early to match StateManager's uniqueness invariant.
 		// Like DeleteThenCreate above, applyNode and destroyNode shallow-copy base and share
-		// read-only Block/Prior pointers; callers MUST NOT mutate them.
+		// read-only Block/oldDeps pointers; applyNode clears Prior because it creates a new instance.
 		deposedKey := "d_" + b.in.RunID
 		if st, ok := b.stateByBlock[rec.BlockID]; ok && st.Deposed != nil {
 			if _, exists := st.Deposed[deposedKey]; exists {
@@ -325,6 +326,7 @@ func (b *applyGraphBuilder) addPlannedNodes(rec plan.PlanRecord, pn *plan.PlanNo
 		applyNode := base
 		applyNode.op = enumor.ApplyOpApply
 		applyNode.deposedKey = deposedKey
+		applyNode.prior = nil
 		if err := b.pushVertex(inst, applyNode, "apply"); err != nil {
 			return err
 		}

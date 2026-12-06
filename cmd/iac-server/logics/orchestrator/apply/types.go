@@ -73,30 +73,6 @@ func (p *ApplyTaskDetailParam) Validate() error {
 	return p.Op.Validate()
 }
 
-// ApplyNodeTaskParam is the custom-flow task param of one apply node.
-// The node ID is passed as CustomFlowTask.ActionID and is not repeated here.
-type ApplyNodeTaskParam struct {
-	BlockID      string                `json:"block_id" validate:"required"`
-	Kind         enumor.BlockKind      `json:"kind" validate:"required"`
-	Op           enumor.ApplyOp        `json:"op" validate:"required"`
-	DeposedKey   string                `json:"deposed_key,omitempty"`
-	DependOn     []string              `json:"depend_on,omitempty"`
-	Block        *iacparser.Block      `json:"block,omitempty"`
-	Prior        *iacstate.StateObject `json:"prior,omitempty"`
-	TaskDetailID string                `json:"task_detail_id" validate:"required"`
-}
-
-// Validate ApplyNodeTaskParam.
-func (p *ApplyNodeTaskParam) Validate() error {
-	if err := validator.Validate.Struct(p); err != nil {
-		return err
-	}
-	if err := p.Kind.Validate(); err != nil {
-		return err
-	}
-	return p.Op.Validate()
-}
-
 // ApplyFlowSubmitResult is returned by SubmitApplyFlow after the apply flow moves to pending.
 // Both IDs are empty when the apply graph has no nodes.
 type ApplyFlowSubmitResult struct {

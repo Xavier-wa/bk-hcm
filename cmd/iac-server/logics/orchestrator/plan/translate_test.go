@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	coreasync "hcm/pkg/api/core/async"
+	apits "hcm/pkg/api/task-server"
 	"hcm/pkg/criteria/enumor"
 	tabletypes "hcm/pkg/dal/table/types"
 	"hcm/pkg/iac/iacstate"
@@ -149,7 +150,7 @@ func TestRestorePlanNodesFromTasks(t *testing.T) {
 			{
 				ActionID: "10",
 				DependOn: tabletypes.StringArray{"2"},
-				Params: mustJSON(&PlanNodeTaskParam{
+				Params: mustJSON(&apits.PlanNodeTaskParam{
 					BlockID:      "tencentcloud_cvm.app",
 					Kind:         enumor.BlockKindResource,
 					DependOn:     []string{"2"},
@@ -161,7 +162,7 @@ func TestRestorePlanNodesFromTasks(t *testing.T) {
 			},
 			{
 				ActionID: "2",
-				Params: mustJSON(&PlanNodeTaskParam{
+				Params: mustJSON(&apits.PlanNodeTaskParam{
 					BlockID:      "tencentcloud_subnet.sub",
 					Kind:         enumor.BlockKindResource,
 					DependOn:     []string{"1"},
@@ -171,7 +172,7 @@ func TestRestorePlanNodesFromTasks(t *testing.T) {
 			},
 			{
 				ActionID: "1",
-				Params: mustJSON(&PlanNodeTaskParam{
+				Params: mustJSON(&apits.PlanNodeTaskParam{
 					BlockID:      "old_orphan",
 					Kind:         enumor.BlockKindResource,
 					Prior:        &iacstate.StateObject{State: map[string]any{"id": "orphan-1"}},
@@ -220,7 +221,7 @@ func TestRestorePlanNodesFromTasks(t *testing.T) {
 		require.Error(t, err)
 
 		_, err = RestorePlanNodesFromTasks([]coreasync.AsyncFlowTask{
-			{ActionID: "2", Params: mustJSON(&PlanNodeTaskParam{BlockID: "b", Kind: "bad"})},
+			{ActionID: "2", Params: mustJSON(&apits.PlanNodeTaskParam{BlockID: "b", Kind: "bad"})},
 		})
 		require.Error(t, err)
 	})

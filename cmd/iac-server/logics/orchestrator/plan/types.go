@@ -56,26 +56,6 @@ func (p *PlanTaskDetailParam) Validate() error {
 	return p.Kind.Validate()
 }
 
-// PlanNodeTaskParam is the custom-flow task param of one plan node.
-// The node id is CustomFlowTask.ActionID and is not repeated here.
-type PlanNodeTaskParam struct {
-	BlockID      string                `json:"block_id" validate:"required"`
-	Kind         enumor.BlockKind      `json:"kind" validate:"required"`
-	DependOn     []string              `json:"depend_on,omitempty"`
-	Block        *iacparser.Block      `json:"block,omitempty"`
-	Prior        *iacstate.StateObject `json:"prior,omitempty"`
-	EffectiveCBD bool                  `json:"effective_cbd,omitempty"`
-	TaskDetailID string                `json:"task_detail_id" validate:"required"`
-}
-
-// Validate PlanNodeTaskParam.
-func (p *PlanNodeTaskParam) Validate() error {
-	if err := validator.Validate.Struct(p); err != nil {
-		return err
-	}
-	return p.Kind.Validate()
-}
-
 // PlanTaskResult combines the async_flow_task execution state with its decoded PlanNodeTaskResult payload.
 type PlanTaskResult struct {
 	Status enumor.TaskState `json:"status"`

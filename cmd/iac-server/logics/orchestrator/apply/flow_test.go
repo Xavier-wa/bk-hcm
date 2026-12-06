@@ -35,6 +35,7 @@ import (
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
+	"hcm/pkg/iac/iacstate"
 	"hcm/pkg/iacparser"
 	"hcm/pkg/kit"
 
@@ -157,14 +158,14 @@ func TestSubmitApplyFlowSuccess(t *testing.T) {
 	require.Empty(t, flowReq.Tasks[0].DependOn)
 	require.Equal(t, []action.ActIDType{"1"}, flowReq.Tasks[1].DependOn)
 
-	var params ApplyNodeTaskParam
+	var params apits.ApplyNodeTaskParam
 	require.NoError(t, flowtest.Remarshal(flowReq.Tasks[1].Params, &params))
 	require.NoError(t, params.Validate())
 	require.Equal(t, "td-2", params.TaskDetailID)
+	require.Equal(t, "repo-1", params.RepositoryID)
 	require.Equal(t, "web", params.BlockID)
 	require.Equal(t, enumor.ApplyOpDestroy, params.Op)
 	require.Equal(t, "d_run-1", params.DeposedKey)
-	require.Equal(t, []string{"1"}, params.DependOn)
 	require.Equal(t, nodes[1].Block, params.Block)
 	rawParams := string(flowtest.MustJSON(t, flowReq.Tasks[1].Params))
 	require.NotContains(t, rawParams, `"id"`)
@@ -436,6 +437,7 @@ func testApplyNodes() []ApplyNode {
 			ID: "2", BlockID: "web", Kind: enumor.BlockKindResource, Op: enumor.ApplyOpDestroy,
 			DeposedKey: "d_run-1", DependOn: []string{"1"},
 			Block: &iacparser.Block{BlockID: "web", Kind: enumor.BlockKindResource},
+			Prior: &iacstate.StateObject{Type: "tencentcloud_instance", State: map[string]any{"name": "web"}},
 		},
 	}
 }

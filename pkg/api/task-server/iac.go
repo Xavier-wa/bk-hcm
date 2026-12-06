@@ -36,6 +36,7 @@ type PlanNodeTaskParam struct {
 	DependOn     []string              `json:"depend_on,omitempty"`
 	Block        *iacparser.Block      `json:"block,omitempty"`
 	Prior        *iacstate.StateObject `json:"prior,omitempty"`
+	EffectiveCBD bool                  `json:"effective_cbd,omitempty"`
 	TaskDetailID string                `json:"task_detail_id"`
 }
 

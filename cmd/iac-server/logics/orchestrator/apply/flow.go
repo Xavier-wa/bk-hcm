@@ -26,6 +26,7 @@ import (
 	"hcm/cmd/iac-server/logics/orchestrator/common"
 	coreiac "hcm/pkg/api/core/iac"
 	iacapi "hcm/pkg/api/data-service/iac"
+	apits "hcm/pkg/api/task-server"
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/enumor"
 	tabletypes "hcm/pkg/dal/table/types"
@@ -134,15 +135,15 @@ func (d *ApplyDispatcher) SubmitApplyFlow(kt *kit.Kit, runID string, bkBizID int
 				Op:         n.Op,
 				DeposedKey: n.DeposedKey,
 			},
-			TaskParam: func(detailID string) any {
-				return &ApplyNodeTaskParam{
+			TaskParam: func(run *coreiac.Run, detailID string) any {
+				return &apits.ApplyNodeTaskParam{
 					BlockID:      n.BlockID,
 					Kind:         n.Kind,
 					Op:           n.Op,
 					DeposedKey:   n.DeposedKey,
-					DependOn:     n.DependOn,
 					Block:        n.Block,
 					Prior:        n.Prior,
+					RepositoryID: run.RepoID,
 					TaskDetailID: detailID,
 				}
 			},

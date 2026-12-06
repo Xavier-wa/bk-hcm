@@ -28,6 +28,7 @@ import (
 	coreasync "hcm/pkg/api/core/async"
 	coreiac "hcm/pkg/api/core/iac"
 	coretask "hcm/pkg/api/core/task"
+	apits "hcm/pkg/api/task-server"
 	"hcm/pkg/criteria/enumor"
 	tabletypes "hcm/pkg/dal/table/types"
 	"hcm/pkg/iacparser"
@@ -111,7 +112,7 @@ func TestRecovery_SixStageCheckpoints(t *testing.T) {
 		initTestIacSetting(false, 8)
 		stub := flowtest.NewMultiServer(t)
 		blk := makeResourceBlock("tencentcloud_vpc.main", "tencentcloud_vpc", nil, nil, nil)
-		param := plan.PlanNodeTaskParam{
+		param := apits.PlanNodeTaskParam{
 			BlockID: blk.BlockID, Kind: enumor.BlockKindResource, Block: blk, TaskDetailID: "td-1",
 		}
 		stub.AddFlow(coreasync.AsyncFlow{ID: "flow-plan-done", Name: enumor.FlowIaCPlan, State: enumor.FlowSuccess},
