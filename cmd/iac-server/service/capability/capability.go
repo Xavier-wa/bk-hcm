@@ -22,6 +22,7 @@ package capability
 
 import (
 	"hcm/cmd/iac-server/logics/audit"
+	"hcm/cmd/iac-server/logics/orchestrator"
 	"hcm/pkg/client"
 	"hcm/pkg/criteria/enumor"
 	croncore "hcm/pkg/cron/core"
@@ -32,9 +33,10 @@ import (
 
 // Capability defines the service's capability
 type Capability struct {
-	WebService *restful.WebService
-	ApiClient  *client.ClientSet
-	Authorizer auth.Authorizer
-	Audit      audit.Interface
-	Tasks      map[enumor.CronTask]croncore.Task
+	WebService   *restful.WebService
+	ApiClient    *client.ClientSet
+	Authorizer   auth.Authorizer
+	Audit        audit.Interface
+	Tasks        map[enumor.CronTask]croncore.Task
+	Orchestrator orchestrator.Interface
 }

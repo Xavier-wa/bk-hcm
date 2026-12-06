@@ -26,4 +26,5 @@ const (
 	CronTaskAsyncFlowAndTaskCleanup CronTask = "async_flow_and_task_cleanup"
 	// CronTaskIacSpecCleanup IaC Spec 失败与超期上传残留定时清理任务。
 	CronTaskIacSpecCleanup CronTask = "iac_spec_cleanup"
+	CronTaskIacRunProcess  CronTask = "iac_run_process"
 )
