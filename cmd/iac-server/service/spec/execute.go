@@ -20,6 +20,7 @@
 package spec
 
 import (
+	"hcm/cmd/iac-server/logics/orchestrator"
 	"hcm/cmd/iac-server/service/capability"
 	"hcm/pkg/api/core"
 	coreiac "hcm/pkg/api/core/iac"
@@ -56,8 +57,8 @@ func (svc *service) newExecutor(bkBizID int64, repositoryID string, req *iacprot
 	}
 }
 
-// ExecuteSpec 按已上传版本号触发 Spec 执行：校验业务权限、仓库归属与 status=uploaded，
-// 沿目录树 children_node_ids 还原模块源码并调用 iacparser.Parse；DAG 编排提交就绪前返回明确错误且不回写执行版本。
+// ExecuteSpec 按已上传版本号触发 Spec 执行：校验业务权限、仓库归属、status=uploaded 及无并发运行任务，
+// 沿目录树 children_node_ids 还原模块源码并调用 iacparser.Parse，随后提交 DAG 编排并回写最近执行记录。
 func (svc *service) ExecuteSpec(cts *rest.Contexts) (any, error) {
 	bkBizID, err := capability.ParseAndAuthorizeBiz(cts, svc.authorizer)
 	if err != nil {
@@ -86,20 +87,79 @@ func (svc *service) ExecuteSpec(cts *rest.Contexts) (any, error) {
 	return svc.newExecutor(bkBizID, repositoryID, req).Execute(cts.Kit)
 }
 
-// Execute 按 loadUploadedSpec -> restoreModules -> parseSpec 顺序驱动单次 Spec 执行。
-func (e *specExecutor) Execute(kt *kit.Kit) (any, error) {
+// Execute 按 loadUploadedSpec -> checkNoActiveRun -> restoreModules -> parseSpec -> orchestrator.Execute
+// 顺序驱动单次 Spec 执行，提交成功后回写 iac_spec.last_run_id 与 iac_repository.last_exec_version。
+func (e *specExecutor) Execute(kt *kit.Kit) (*iacproto.ExecuteSpecResp, error) {
 	if err := e.loadUploadedSpec(kt); err != nil {
+		return nil, err
+	}
+	if err := checkNoActiveRun(kt, e.svc.client, e.repositoryID); err != nil {
 		return nil, err
 	}
 	if err := e.restoreModules(kt); err != nil {
 		return nil, err
 	}
-	if _, err := e.parseSpec(kt); err != nil {
+	parseRes, err := e.parseSpec(kt)
+	if err != nil {
 		return nil, err
 	}
 
-	// TODO: submit plan flow and return run_id
-	return nil, errf.New(errf.Aborted, "plan flow orchestration is not implemented yet")
+	mode := e.req.Mode
+	if mode == "" {
+		mode = enumor.RunModePlanAndApply
+	}
+
+	execResp, err := e.svc.orchestrator.Execute(kt, &orchestrator.ExecuteReq{
+		BkBizID:      e.bkBizID,
+		RepositoryID: e.repositoryID,
+		SpecID:       e.spec.ID,
+		SpecVersion:  e.spec.Version,
+		Mode:         mode,
+		Blocks:       parseRes.Blocks,
+	})
+	if err != nil {
+		logs.Errorf("submit iac spec execution failed, err: %v, repository_id: %s, spec_id: %s, version: %s, rid: %s",
+			err, e.repositoryID, e.spec.ID, e.spec.Version, kt.Rid)
+		return nil, err
+	}
+
+	e.recordLastExecution(kt, execResp.RunID)
+
+	return &iacproto.ExecuteSpecResp{
+		RunID:                execResp.RunID,
+		Phase:                execResp.Phase,
+		RepositoryID:         e.repositoryID,
+		SpecID:               e.spec.ID,
+		Version:              e.spec.Version,
+		PlanTaskManagementID: execResp.PlanTaskManagementID,
+		PlanFlowID:           execResp.PlanFlowID,
+	}, nil
+}
+
+// recordLastExecution 在编排提交成功后回写 iac_spec.last_run_id 与 iac_repository.last_exec_version；
+// 因执行任务已入库并异步推进，回写失败仅记录告警日志而不中断响应返回。
+func (e *specExecutor) recordLastExecution(kt *kit.Kit, runID string) {
+	err := e.svc.client.DataService().Global.IacSpec.BatchUpdate(kt, &dataiac.IacSpecBatchUpdateReq{
+		Items: []dataiac.IacSpecUpdateField{{
+			ID:        e.spec.ID,
+			LastRunID: runID,
+		}},
+	})
+	if err != nil {
+		logs.Warnf("update iac spec last_run_id failed, err: %v, spec_id: %s, run_id: %s, rid: %s",
+			err, e.spec.ID, runID, kt.Rid)
+	}
+
+	err = e.svc.client.DataService().Global.IacRepository.BatchUpdate(kt, &dataiac.IacRepositoryBatchUpdateReq{
+		Items: []dataiac.IacRepositoryUpdateField{{
+			ID:              e.repositoryID,
+			LastExecVersion: e.spec.Version,
+		}},
+	})
+	if err != nil {
+		logs.Warnf("update iac repository last_exec_version failed, err: %v, repository_id: %s, version: %s, rid: %s",
+			err, e.repositoryID, e.spec.Version, kt.Rid)
+	}
 }
 
 // loadUploadedSpec 按 (bk_biz_id, repository_id, version) 定位目标 Spec 并确认其已处于 uploaded 状态。

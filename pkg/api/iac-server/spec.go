@@ -207,6 +207,8 @@ type GetSpecNodeFileResp struct {
 type ExecuteSpecReq struct {
 	// Version 目标 Spec 版本号（必填，长度 1-64 且仅含 [A-Za-z0-9._-]）。
 	Version string `json:"version" validate:"required"`
+	// Mode 执行模式（可选，默认 plan_and_apply；枚举值：plan_only / plan_and_apply）。
+	Mode enumor.RunMode `json:"mode,omitempty"`
 	// Vars 传入根模块 variable 的运行期变量字典（可选）。
 	Vars map[string]any `json:"vars,omitempty"`
 }
@@ -216,13 +218,22 @@ func (req *ExecuteSpecReq) Validate() error {
 	if err := validator.Validate.Struct(req); err != nil {
 		return err
 	}
-	return ValidateSpecVersion(req.Version)
+	if err := ValidateSpecVersion(req.Version); err != nil {
+		return err
+	}
+	if req.Mode != "" {
+		return req.Mode.Validate()
+	}
+	return nil
 }
 
 // ExecuteSpecResp Spec 执行响应数据。
 type ExecuteSpecResp struct {
-	RunID        string `json:"run_id"`
-	RepositoryID string `json:"repository_id"`
-	SpecID       string `json:"spec_id"`
-	Version      string `json:"version"`
+	RunID                string          `json:"run_id"`
+	Phase                enumor.RunPhase `json:"phase"`
+	RepositoryID         string          `json:"repository_id"`
+	SpecID               string          `json:"spec_id"`
+	Version              string          `json:"version"`
+	PlanTaskManagementID string          `json:"plan_task_mgmt_id,omitempty"`
+	PlanFlowID           string          `json:"plan_flow_id,omitempty"`
 }

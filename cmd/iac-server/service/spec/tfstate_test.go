@@ -288,6 +288,57 @@ func TestUploadSpecTfstateEmptyResourcesAndNonEmptyRepoRejection(t *testing.T) {
 		assert.Empty(t, b.nodes)
 		assert.Len(t, b.states, 1)
 	})
+
+	t.Run("active non-terminal run rejects tfstate import with zero DB writes", func(t *testing.T) {
+		b := seedStandardTfstateBackend()
+		b.runs["run-active"] = coreiac.Run{
+			ID:     "run-active",
+			RepoID: "repo-1",
+			Phase:  enumor.RunPhasePlanRunning,
+		}
+		container := newTestSpecContainer(b, map[int64]bool{100: true})
+
+		req := makeJSONUploadReq(t, "/api/v1/iac/bizs/100/repository/repo-1/spec/upload", map[string]any{
+			"version": "v1.0.0",
+			"modules": map[string]map[string]string{
+				".": {"main.tf": testTfstateHCL},
+			},
+			"tfstate": json.RawMessage(testSampleTfstate),
+		})
+		rec := httptest.NewRecorder()
+		container.ServeHTTP(rec, req)
+
+		code, _, _ := decodeAPIResp(t, rec)
+		assert.Equal(t, int32(errf.InvalidParameter), code)
+		assert.Empty(t, b.specs)
+		assert.Empty(t, b.nodes)
+		assert.Empty(t, b.states)
+	})
+
+	t.Run("terminal run does not block tfstate import", func(t *testing.T) {
+		b := seedStandardTfstateBackend()
+		b.runs["run-done"] = coreiac.Run{
+			ID:     "run-done",
+			RepoID: "repo-1",
+			Phase:  enumor.RunPhaseSucceeded,
+		}
+		container := newTestSpecContainer(b, map[int64]bool{100: true})
+
+		req := makeJSONUploadReq(t, "/api/v1/iac/bizs/100/repository/repo-1/spec/upload", map[string]any{
+			"version": "v1.0.0",
+			"modules": map[string]map[string]string{
+				".": {"main.tf": testTfstateHCL},
+			},
+			"tfstate": json.RawMessage(testSampleTfstate),
+		})
+		rec := httptest.NewRecorder()
+		container.ServeHTTP(rec, req)
+
+		code, data, msg := decodeAPIResp(t, rec)
+		require.Equal(t, int32(errf.OK), code, "msg: %s", msg)
+		assert.Equal(t, float64(2), data["imported_state_count"])
+		assert.Len(t, b.states, 2)
+	})
 }
 
 func TestUploadSpecTfstateMetadataValidationZeroWrites(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"time"
 
+	"hcm/cmd/iac-server/logics/orchestrator"
 	logicstate "hcm/cmd/iac-server/logics/state"
 	"hcm/cmd/iac-server/service/capability"
 	"hcm/pkg/api/core"
@@ -42,6 +43,7 @@ type service struct {
 	authorizer      auth.Authorizer
 	cleaner         *specCleaner
 	tfstateImporter *tfstateImporter
+	orchestrator    orchestrator.Interface
 }
 
 // InitService 初始化并注册业务视角 IaC Spec 上传、查询浏览、执行及内部清理触发路由。
@@ -56,6 +58,7 @@ func InitService(cap *capability.Capability) {
 		authorizer:      cap.Authorizer,
 		cleaner:         cleaner,
 		tfstateImporter: newTfstateImporter(cap.ApiClient, resolver, cleaner),
+		orchestrator:    cap.Orchestrator,
 	}
 
 	h := rest.NewHandler()

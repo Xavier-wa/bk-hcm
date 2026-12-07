@@ -127,9 +127,27 @@ func (imp *tfstateImporter) countActiveRepoStates(kt *kit.Kit, repositoryID stri
 
 // checkNoActiveRun 校验目标仓库是否存在未结束的执行任务。
 func (imp *tfstateImporter) checkNoActiveRun(kt *kit.Kit, repositoryID string) error {
-	// TODO: 待 iac_run 表及执行编排能力落地后，在此查询目标仓库是否存在非终态 iac_run，存在时返回 InvalidParameter 拒绝导入。
-	_ = kt
-	_ = repositoryID
+	return checkNoActiveRun(kt, imp.client, repositoryID)
+}
+
+// checkNoActiveRun 查询目标仓库是否存在非终态 iac_run，存在时返回 InvalidParameter 拒绝并发执行或状态导入。
+func checkNoActiveRun(kt *kit.Kit, cli *client.ClientSet, repositoryID string) error {
+	res, err := cli.DataService().Global.IacRun.List(kt, &dataiac.IacRunListReq{
+		Filter: tools.ExpressionAnd(
+			tools.RuleEqual("repo_id", repositoryID),
+			tools.RuleIn("phase", enumor.NonTerminalRunPhases()),
+		),
+		Page: &core.BasePage{Count: true},
+	})
+	if err != nil {
+		logs.Errorf("count active iac runs failed, err: %v, repository_id: %s, rid: %s", err, repositoryID, kt.Rid)
+		return err
+	}
+	if res != nil && res.Count > 0 {
+		return errf.Newf(errf.InvalidParameter,
+			"repository %s already has %d active run(s), concurrent execution or state import is not allowed",
+			repositoryID, res.Count)
+	}
 	return nil
 }
 

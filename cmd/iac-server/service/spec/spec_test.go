@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"hcm/cmd/iac-server/logics/orchestrator"
 	"hcm/cmd/iac-server/service/capability"
 	"hcm/pkg/api/core"
 	coreiac "hcm/pkg/api/core/iac"
@@ -86,12 +87,41 @@ func (a *stubAuthorizer) AuthorizeWithPerm(_ *kit.Kit, resources ...meta.Resourc
 	return nil
 }
 
+type stubOrchestrator struct {
+	mu      sync.Mutex
+	calls   int
+	lastReq *orchestrator.ExecuteReq
+	resp    *orchestrator.ExecuteResp
+	err     error
+}
+
+func (s *stubOrchestrator) Execute(_ *kit.Kit, req *orchestrator.ExecuteReq) (*orchestrator.ExecuteResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.lastReq = req
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.resp != nil {
+		return s.resp, nil
+	}
+	return &orchestrator.ExecuteResp{
+		RunID:                fmt.Sprintf("run-%d", s.calls),
+		Phase:                enumor.RunPhasePlanRunning,
+		PlanTaskManagementID: fmt.Sprintf("tm-%d", s.calls),
+		PlanFlowID:           fmt.Sprintf("flow-%d", s.calls),
+	}, nil
+}
+
 type mockSpecBackend struct {
 	mu                    sync.Mutex
 	repos                 map[string]coreiac.IacRepository
 	specs                 map[string]coreiac.IacSpec
 	nodes                 map[string]coreiac.IacSpecNode
 	states                map[string]coreiac.IacState
+	runs                  map[string]coreiac.Run
+	orch                  *stubOrchestrator
 	pluginInstances       map[string]coreplugin.IacPluginInstance
 	plugins               []coreplugin.IaCPlugin
 	pluginSchemas         map[string]*coreplugin.PluginSchema
@@ -114,6 +144,8 @@ func newMockSpecBackend() *mockSpecBackend {
 		specs:           make(map[string]coreiac.IacSpec),
 		nodes:           make(map[string]coreiac.IacSpecNode),
 		states:          make(map[string]coreiac.IacState),
+		runs:            make(map[string]coreiac.Run),
+		orch:            &stubOrchestrator{},
 		pluginInstances: make(map[string]coreplugin.IacPluginInstance),
 		pluginSchemas:   make(map[string]*coreplugin.PluginSchema),
 	}
@@ -155,6 +187,7 @@ func newTestSpecContainer(b *mockSpecBackend, allowedBiz map[int64]bool) *restfu
 		Tasks: map[enumor.CronTask]croncore.Task{
 			enumor.CronTaskIacSpecCleanup: stubCleanupTask{},
 		},
+		Orchestrator: b.orch,
 	})
 	return restful.NewContainer().Add(ws)
 }
@@ -358,6 +391,24 @@ func (b *mockSpecBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": errf.OK,
 			"data": &dataiac.IacSpecNodeListResult{Count: uint64(len(matched)), Details: matched},
+		})
+
+	case strings.HasSuffix(r.URL.Path, "/iac_runs/list"):
+		req := new(dataiac.IacRunListReq)
+		_ = json.NewDecoder(r.Body).Decode(req)
+		matched := make([]coreiac.Run, 0)
+		for _, run := range b.runs {
+			if matchFilterValues(req.Filter, map[string]any{
+				"id":      run.ID,
+				"repo_id": run.RepoID,
+				"phase":   string(run.Phase),
+			}) {
+				matched = append(matched, run)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": errf.OK,
+			"data": &dataiac.IacRunListResult{Count: uint64(len(matched)), Details: matched},
 		})
 
 	case strings.HasSuffix(r.URL.Path, "/iac_state/list"):
@@ -915,18 +966,85 @@ resource "tencentcloud_vpc" "main" {
 	assert.Equal(t, float64(errf.InvalidParameter), missingVarResp["code"])
 	assert.Contains(t, missingVarResp["message"], "missing required variable")
 
-	// 3. 传入必填变量后 Parse 成功，但编排提交处于 TODO 状态：返回明确错误，且不回写 last_run_id 与 last_exec_version
+	// 3. 非法 mode 参数被拒绝
+	invalidModeResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
+		map[string]any{
+			"version": "v1.0.0",
+			"mode":    "invalid_mode",
+			"vars":    map[string]any{"vpc_name": "prod-vpc"},
+		})
+	assert.Equal(t, float64(errf.InvalidParameter), invalidModeResp["code"])
+
+	// 4. 仓库存在非终态 iac_run 时拒绝并发执行，且不触发编排也不回写记录
+	b.runs["run-active"] = coreiac.Run{
+		ID:     "run-active",
+		RepoID: "repo-1",
+		Phase:  enumor.RunPhasePlanRunning,
+	}
 	b.updateSeq = nil
-	todoResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
+	activeRunResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
 		map[string]any{
 			"version": "v1.0.0",
 			"vars":    map[string]any{"vpc_name": "prod-vpc"},
 		})
-	assert.Equal(t, float64(errf.Aborted), todoResp["code"])
-	assert.Contains(t, todoResp["message"], "plan flow orchestration is not implemented")
+	assert.Equal(t, float64(errf.InvalidParameter), activeRunResp["code"])
+	assert.Equal(t, 0, b.orch.calls)
+	assert.Empty(t, b.updateSeq)
+	delete(b.runs, "run-active")
+
+	// 5. 编排提交失败时返回错误，且不回写 last_run_id 与 last_exec_version
+	b.orch.err = errf.New(errf.Aborted, "injected orchestrator error")
+	b.updateSeq = nil
+	orchErrResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
+		map[string]any{
+			"version": "v1.0.0",
+			"vars":    map[string]any{"vpc_name": "prod-vpc"},
+		})
+	assert.Equal(t, float64(errf.Aborted), orchErrResp["code"])
 	assert.Empty(t, b.updateSeq)
 	assert.Equal(t, "", b.specs[specID].LastRunID)
 	assert.Equal(t, "", b.repos["repo-1"].LastExecVersion)
+	b.orch.err = nil
+
+	// 6. 终态 iac_run 不阻断执行；缺省 mode 默认使用 plan_and_apply，成功后回写 last_run_id 与 last_exec_version
+	b.runs["run-done"] = coreiac.Run{
+		ID:     "run-done",
+		RepoID: "repo-1",
+		Phase:  enumor.RunPhaseSucceeded,
+	}
+	b.updateSeq = nil
+	okResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
+		map[string]any{
+			"version": "v1.0.0",
+			"vars":    map[string]any{"vpc_name": "prod-vpc"},
+		})
+	assert.Equal(t, float64(errf.OK), okResp["code"])
+	okData := okResp["data"].(map[string]any)
+	assert.Equal(t, "run-2", okData["run_id"])
+	assert.Equal(t, string(enumor.RunPhasePlanRunning), okData["phase"])
+	assert.Equal(t, "repo-1", okData["repository_id"])
+	assert.Equal(t, specID, okData["spec_id"])
+	assert.Equal(t, "v1.0.0", okData["version"])
+	assert.Equal(t, "tm-2", okData["plan_task_mgmt_id"])
+	assert.Equal(t, "flow-2", okData["plan_flow_id"])
+	require.NotNil(t, b.orch.lastReq)
+	assert.Equal(t, enumor.RunModePlanAndApply, b.orch.lastReq.Mode)
+	assert.Equal(t, specID, b.orch.lastReq.SpecID)
+	assert.Equal(t, "v1.0.0", b.orch.lastReq.SpecVersion)
+	assert.NotEmpty(t, b.orch.lastReq.Blocks)
+	assert.Equal(t, []string{"spec", "repo"}, b.updateSeq)
+	assert.Equal(t, "run-2", b.specs[specID].LastRunID)
+	assert.Equal(t, "v1.0.0", b.repos["repo-1"].LastExecVersion)
+
+	// 7. 显式传入 mode=plan_only 时透传给编排器
+	planOnlyResp := doSpecJSONReq(t, c, http.MethodPost, "/api/v1/iac/bizs/213/repository/repo-1/spec/execute",
+		map[string]any{
+			"version": "v1.0.0",
+			"mode":    "plan_only",
+			"vars":    map[string]any{"vpc_name": "prod-vpc"},
+		})
+	assert.Equal(t, float64(errf.OK), planOnlyResp["code"])
+	assert.Equal(t, enumor.RunModePlanOnly, b.orch.lastReq.Mode)
 }
 
 func TestCleanSingleSkipsWhenUploadingAlreadyActivated(t *testing.T) {
