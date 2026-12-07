@@ -98,6 +98,5 @@ func (proc *pluginProcess) unbound() bool {
 }
 
 func (proc *pluginProcess) exited() bool {
-	exec, ok := proc.exec.(*executor.PluginExecutor)
-	return ok && exec.Exited()
+	return proc.manager != nil && proc.manager.Exited()
 }

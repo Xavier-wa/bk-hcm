@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: 启动有界且隔离进程临时文件
-插件 MUST 在独立进程组和短路径专属临时目录中启动，目录用于 `TMPDIR` 和 `cmd.Dir`。启动超时、取消或握手失败 MUST 回收已启动的进程，不向调用方交付句柄。目录 MUST 在确认退出后清理，`Exited()` MUST NOT 在真实退出前返回 true。
+插件 MUST 在独立进程组和短路径专属临时目录中启动，目录用于 `TMPDIR` 和 `cmd.Dir`（未显式指定时）。启动超时或握手失败 MUST 对齐调用方上下文 deadline 并回收已启动的进程及同组子进程，不向调用方交付句柄。目录 MUST 在确认退出后清理，`Exited()` MUST NOT 在真实退出前返回 true。
 
-#### Scenario: 插件握手未完成而启动被取消
-- **WHEN** 插件子进程已经创建，启动上下文在握手完成前取消
-- **THEN** 不交付执行器，结束并回收子进程及需终止的同组进程，清理专属目录
+#### Scenario: 插件握手超时或失败
+- **WHEN** 插件子进程已经创建，握手未在上下文 deadline 内完成或握手失败
+- **THEN** 不交付执行器，结束并回收子进程及同组进程，清理专属目录
 
 ## MODIFIED Requirements
 

@@ -103,7 +103,19 @@ func (p *PluginPool) cleanExitedLocked(exited []*pluginProcess) {
 	for _, proc := range exited {
 		if p.finishClosedLocked(proc) {
 			logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
+			if proc.state != stateClosing && proc.manager != nil {
+				p.wg.Add(1)
+				go p.closeExited(proc)
+			}
 		}
+	}
+}
+
+func (p *PluginPool) closeExited(proc *pluginProcess) {
+	defer p.wg.Done()
+
+	if err := proc.manager.Close(); err != nil {
+		logs.Warnf("close exited plugin %s process %d failed, err: %v", p.pluginName, proc.id, err)
 	}
 }
 

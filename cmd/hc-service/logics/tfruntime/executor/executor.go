@@ -202,11 +202,16 @@ func (e *PluginExecutor) decodeObject(schema *tfplugin5.Schema, value *tfplugin5
 // A StopProvider error is logged and does not skip Kill. A repeated Close runs this sequence once.
 // StopProvider does not enter the business-RPC latch.
 func (e *PluginExecutor) Close() error {
+	return e.CloseWithTimeout(0)
+}
+
+// CloseWithTimeout behaves like Close, waiting at most grace for in-flight RPCs when grace > 0.
+func (e *PluginExecutor) CloseWithTimeout(grace time.Duration) error {
 	e.once.Do(func() {
 		e.mu.Lock()
 		e.closing = true
 		e.mu.Unlock()
-		e.wg.Wait()
+		e.waitInFlight(grace)
 
 		defer func() {
 			e.client.Kill()
@@ -224,6 +229,28 @@ func (e *PluginExecutor) Close() error {
 		}
 	})
 	return e.closeErr
+}
+
+func (e *PluginExecutor) waitInFlight(timeout time.Duration) {
+	if timeout <= 0 {
+		e.wg.Wait()
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logs.Warnf("plugin close grace timeout reached, proceeding to stop: plugin=%s plugin_version=%s timeout=%s",
+			e.name, e.version, timeout)
+	}
 }
 
 // stopProvider calls StopProvider without the business-RPC latch.

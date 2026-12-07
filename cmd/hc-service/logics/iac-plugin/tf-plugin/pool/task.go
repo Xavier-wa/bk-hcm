@@ -79,6 +79,7 @@ func (p *PluginPool) startProcess(kt *kit.Kit) (*tfruntime.ProcessManager, execu
 	manager := tfruntime.NewProcessManager(p.pluginName, p.execPath, nil, "", "")
 	manager.SetValueCodec(codec.Codec{})
 	manager.SetSchemas(schemas)
+	manager.DisableShutdownWatch()
 
 	exec, err := manager.Start(kt.Ctx)
 	if err == nil && exec == nil {
@@ -181,7 +182,7 @@ func (p *PluginPool) runClose(proc *pluginProcess) {
 	defer p.wg.Done()
 
 	kt := kit.New()
-	err := proc.manager.Close()
+	err := proc.manager.CloseWithTimeout(p.cfg.GraceCloseTimeout)
 	if !proc.exited() {
 		logs.Warnf("close plugin process did not confirm exit, err: %v, plugin: %s, process: %d, rid: %s",
 			err, p.pluginName, proc.id, kt.Rid)
