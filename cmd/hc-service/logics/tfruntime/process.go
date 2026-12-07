@@ -66,6 +66,7 @@ type ProcessManager struct {
 
 	executor *executor.PluginExecutor
 	codec    executor.ValueCodec
+	schemas  *executor.RuntimeSchemas
 	starting bool
 	// started stays set after a successful Start. Close does not clear it.
 	started bool
@@ -93,6 +94,17 @@ func (m *ProcessManager) SetValueCodec(codec executor.ValueCodec) {
 	m.codec = codec
 	if m.executor != nil {
 		m.executor.SetCodec(codec)
+	}
+}
+
+// SetSchemas installs shared read-only protocol schemas onto the executor.
+// Schemas set before Start are copied onto the executor once launched.
+func (m *ProcessManager) SetSchemas(schemas *executor.RuntimeSchemas) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.schemas = schemas
+	if m.executor != nil && schemas != nil {
+		m.executor.SetSchemas(schemas)
 	}
 }
 
@@ -126,6 +138,9 @@ func (m *ProcessManager) Start(ctx context.Context) (executor.Executor, error) {
 	m.mu.Lock()
 	m.executor = exec
 	exec.SetCodec(m.codec)
+	if m.schemas != nil {
+		exec.SetSchemas(m.schemas)
+	}
 	m.starting = false
 	m.started = true
 	m.mu.Unlock()

@@ -71,8 +71,14 @@ func (p *PluginPool) runCreate(proc *pluginProcess) {
 }
 
 func (p *PluginPool) startProcess(kt *kit.Kit) (*tfruntime.ProcessManager, executor.Executor, error) {
+	schemas, err := p.getRuntimeSchemas(kt)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	manager := tfruntime.NewProcessManager(p.pluginName, p.execPath, nil, "", "")
 	manager.SetValueCodec(codec.Codec{})
+	manager.SetSchemas(schemas)
 
 	exec, err := manager.Start(kt.Ctx)
 	if err == nil && exec == nil {

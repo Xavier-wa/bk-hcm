@@ -259,6 +259,46 @@ func TestPluginExecutor_ConfigureProvider_Config(t *testing.T) {
 	}
 }
 
+func TestPluginExecutor_ConfigureProvider_InjectedSchemas(t *testing.T) {
+	shared := &RuntimeSchemas{
+		Provider: objectSchema(stringAttr("secret_id", true)),
+		Resources: map[string]*tfplugin5.Schema{
+			"tcloud_cvm": objectSchema(stringAttr("id", false)),
+		},
+		DataSources: map[string]*tfplugin5.Schema{
+			"tcloud_image": objectSchema(stringAttr("id", false)),
+		},
+	}
+
+	for i := 0; i < 2; i++ {
+		fake := &fakePlugin{
+			getSchema: func(*tfplugin5.GetProviderSchema_Request) (*tfplugin5.GetProviderSchema_Response, error) {
+				t.Fatalf("executor %d unexpectedly called GetSchema when schemas were injected", i)
+				return nil, nil
+			},
+		}
+		loadEchoPrepare(fake)
+		exec := newAPIExecutor(fake)
+		exec.SetCodec(&jsonCodec{})
+		exec.SetSchemas(shared)
+
+		ctx := context.Background()
+		if _, err := exec.ConfigureProvider(ctx, map[string]any{"secret_id": "ak-test-value"}); err != nil {
+			t.Fatalf("executor %d ConfigureProvider failed: %v", i, err)
+		}
+		if _, err := exec.ReadResource(ctx, "tcloud_cvm", map[string]any{"id": "ins-1"}, nil); err != nil {
+			t.Fatalf("executor %d ReadResource failed: %v", i, err)
+		}
+		if _, err := exec.ReadDataSource(ctx, "tcloud_image", map[string]any{"id": "img-1"}); err != nil {
+			t.Fatalf("executor %d ReadDataSource failed: %v", i, err)
+		}
+		if fake.count("GetSchema") != 0 || fake.count("PrepareProviderConfig") != 1 || fake.count("Configure") != 1 {
+			t.Fatalf("executor %d calls: getSchema=%d prepare=%d configure=%d",
+				i, fake.count("GetSchema"), fake.count("PrepareProviderConfig"), fake.count("Configure"))
+		}
+	}
+}
+
 type jsonCodec struct {
 	err   error
 	calls int

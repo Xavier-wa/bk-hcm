@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/pkg/api/core"
 	coreplugin "hcm/pkg/api/core/plugin"
@@ -88,9 +89,10 @@ func (o *PluginRegistryOptions) applyDefaultsAndValidate(entries map[string]disc
 
 // PluginRegistry manages process pools for all enabled local Terraform plugins on this replica.
 type PluginRegistry struct {
-	dataCli *dsset.Client
-	entries map[string]discovery.PluginEntry
-	opts    PluginRegistryOptions
+	dataCli   *dsset.Client
+	schemaMgr *pluginschema.SchemaManager
+	entries   map[string]discovery.PluginEntry
+	opts      PluginRegistryOptions
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -102,11 +104,14 @@ type PluginRegistry struct {
 }
 
 // NewPluginRegistry validates pool options and creates a PluginRegistry.
-func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.PluginEntry,
-	opts PluginRegistryOptions) (*PluginRegistry, error) {
+func NewPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaManager,
+	entries map[string]discovery.PluginEntry, opts PluginRegistryOptions) (*PluginRegistry, error) {
 
 	if dataCli == nil {
 		return nil, errors.New("data service client should not be nil")
+	}
+	if schemaMgr == nil {
+		return nil, errors.New("schema manager should not be nil")
 	}
 	if err := opts.applyDefaultsAndValidate(entries); err != nil {
 		return nil, err
@@ -114,12 +119,13 @@ func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.Plugi
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &PluginRegistry{
-		dataCli: dataCli,
-		entries: entries,
-		opts:    opts,
-		ctx:     ctx,
-		cancel:  cancel,
-		pools:   make(map[string]*PluginPool),
+		dataCli:   dataCli,
+		schemaMgr: schemaMgr,
+		entries:   entries,
+		opts:      opts,
+		ctx:       ctx,
+		cancel:    cancel,
+		pools:     make(map[string]*PluginPool),
 	}, nil
 }
 
@@ -242,6 +248,7 @@ func (r *PluginRegistry) createEnabledPools(kt *kit.Kit, enabled map[string]bool
 			PluginVersion: entry.PluginVersion,
 			ExecPath:      entry.ExecPath,
 			Config:        r.opts.poolConfig(entry.PluginName),
+			SchemaManager: r.schemaMgr,
 		})
 		if err != nil {
 			logs.Errorf("create pool of plugin %s failed, err: %v, rid: %s", entry.PluginName, err, kt.Rid)

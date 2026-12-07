@@ -38,6 +38,23 @@ var ErrDiagnostic = errors.New("terraform plugin diagnostics contain an error")
 // ErrInvalidConfig is returned when the provider config cannot be encoded against the provider schema.
 var ErrInvalidConfig = errors.New("invalid terraform provider config")
 
+// RuntimeSchemas holds read-only protocol schemas shared across executors.
+// Callers must not mutate the struct or its maps after sharing.
+type RuntimeSchemas struct {
+	Provider    *tfplugin5.Schema
+	Resources   map[string]*tfplugin5.Schema
+	DataSources map[string]*tfplugin5.Schema
+}
+
+// SetSchemas installs pre-adapted read-only protocol schemas so ConfigureProvider and resource RPCs
+// reuse them without calling GetProviderSchema.
+func (e *PluginExecutor) SetSchemas(schemas *RuntimeSchemas) {
+	if schemas == nil {
+		return
+	}
+	e.storeSchemas(schemas.Provider, schemas.Resources, schemas.DataSources)
+}
+
 // GetProviderSchema reads the provider schema and adapts it for the caller.
 // The request has no business fields. The protocol schemas stay on the executor for later encoding.
 func (e *PluginExecutor) GetProviderSchema(ctx context.Context) (*types.ProviderSchema, error) {

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/cmd/hc-service/logics/tfruntime"
 	coreplugin "hcm/pkg/api/core/plugin"
@@ -98,10 +99,14 @@ func TestEnabledPlugins(t *testing.T) {
 func newTestPluginRegistry(t *testing.T) *PluginRegistry {
 	t.Helper()
 
+	cli := &dsset.Client{}
+	schemaMgr := pluginschema.NewSchemaManager(cli, 0)
+	t.Cleanup(schemaMgr.Close)
+
 	entries := map[string]discovery.PluginEntry{
 		"tcloud": {PluginName: "tcloud", PluginVersion: "1.0.0", ExecPath: "/bin/fake"},
 	}
-	r, err := NewPluginRegistry(&dsset.Client{}, entries, PluginRegistryOptions{
+	r, err := NewPluginRegistry(cli, schemaMgr, entries, PluginRegistryOptions{
 		Pool:              PoolConfig{MaxProcesses: 2},
 		CheckInterval:     time.Hour,
 		MaxTotalProcesses: 2,
@@ -126,33 +131,38 @@ func TestPluginRegistrySyncAfterClose(t *testing.T) {
 // TestNewPluginRegistryRejectsInvalidConfig 池参数不合法时创建注册表就失败，服务据此拒绝启动，而不是等到建池时才发现。
 func TestNewPluginRegistryRejectsInvalidConfig(t *testing.T) {
 	cli := &dsset.Client{}
+	schemaMgr := pluginschema.NewSchemaManager(cli, 0)
+	t.Cleanup(schemaMgr.Close)
 	valid := PluginRegistryOptions{Pool: PoolConfig{MaxProcesses: 4}, CheckInterval: time.Second, MaxTotalProcesses: 4}
 
-	_, err := NewPluginRegistry(cli, nil, valid)
+	_, err := NewPluginRegistry(cli, schemaMgr, nil, valid)
 	assert.NoError(t, err)
 
 	tooManyUnbound := valid
 	tooManyUnbound.Pool.MinUnbindProcesses = 5
-	_, err = NewPluginRegistry(cli, nil, tooManyUnbound)
+	_, err = NewPluginRegistry(cli, schemaMgr, nil, tooManyUnbound)
 	assert.ErrorContains(t, err, "minUnbindProcesses")
 
 	noInterval := valid
 	noInterval.CheckInterval = 0
-	_, err = NewPluginRegistry(cli, nil, noInterval)
+	_, err = NewPluginRegistry(cli, schemaMgr, nil, noInterval)
 	assert.Error(t, err)
 
-	_, err = NewPluginRegistry(nil, nil, valid)
+	_, err = NewPluginRegistry(nil, schemaMgr, nil, valid)
 	assert.Error(t, err, "data service client is required")
+
+	_, err = NewPluginRegistry(cli, nil, nil, valid)
+	assert.Error(t, err, "schema manager is required")
 
 	badOverride := valid
 	badOverride.Pool.MinUnbindProcesses = 2
 	badOverride.Overrides = map[string]PoolOverride{"alicloud": {MaxProcesses: 1}}
-	_, err = NewPluginRegistry(cli, nil, badOverride)
+	_, err = NewPluginRegistry(cli, schemaMgr, nil, badOverride)
 	assert.ErrorContains(t, err, "alicloud")
 
 	goodOverride := badOverride
 	goodOverride.Overrides = map[string]PoolOverride{"alicloud": {MaxProcesses: 1, MinUnbindProcesses: cvt.ValToPtr(0)}}
-	_, err = NewPluginRegistry(cli, nil, goodOverride)
+	_, err = NewPluginRegistry(cli, schemaMgr, nil, goodOverride)
 	assert.NoError(t, err)
 }
 
@@ -168,12 +178,15 @@ func TestNewPluginRegistryMaxTotalProcesses(t *testing.T) {
 		MaxTotalProcesses: 8,
 	}
 	cli := &dsset.Client{}
-	r, err := NewPluginRegistry(cli, entries, opts)
+	schemaMgr := pluginschema.NewSchemaManager(cli, 0)
+	t.Cleanup(schemaMgr.Close)
+
+	r, err := NewPluginRegistry(cli, schemaMgr, entries, opts)
 	require.NoError(t, err)
 	require.NoError(t, r.Close(context.Background()))
 
 	opts.Overrides["tencentcloud"] = PoolOverride{MaxProcesses: 6}
-	_, err = NewPluginRegistry(cli, entries, opts)
+	_, err = NewPluginRegistry(cli, schemaMgr, entries, opts)
 	assert.ErrorContains(t, err, "exceeds maxTotalProcesses 8")
 }
 

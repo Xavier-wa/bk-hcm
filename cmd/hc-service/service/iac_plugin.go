@@ -85,14 +85,15 @@ func (s *Service) initIaCPlugin() error {
 	}
 
 	dataCli := s.clientSet.DataService()
+	schemaMgr := pluginschema.NewSchemaManager(dataCli, 0)
 
 	// 初始化插件进程池
-	poolRegistry, err := newPluginRegistry(dataCli, entries)
+	poolRegistry, err := newPluginRegistry(dataCli, schemaMgr, entries)
 	if err != nil {
+		schemaMgr.Close()
 		return err
 	}
 
-	schemaMgr := pluginschema.NewSchemaManager(dataCli, 0)
 	tfRegister := register.New(dataCli, iacMutex, schemaMgr, register.Options{
 		LockLeaseSeconds: cfg.LockLeaseSeconds,
 		LockWaitTimeout:  time.Duration(cfg.LockWaitTimeoutSeconds) * time.Second,
@@ -172,13 +173,15 @@ func (s *Service) StartPluginTasks() {
 
 // newPluginRegistry 创建 tf 插件进程池的索引（pool.PluginRegistry），此时不建池。池参数不合法时返回错误，进程不应启动服务。
 // 开关关闭或没有本地 tf 插件时不创建。
-func newPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.PluginEntry) (*pool.PluginRegistry, error) {
+func newPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaManager,
+	entries map[string]discovery.PluginEntry) (*pool.PluginRegistry, error) {
+
 	cfg := cc.HCService().IaCPlugin.TF.Pool
 	if !cfg.Enabled || len(entries) == 0 {
 		return nil, nil
 	}
 
-	registry, err := pool.NewPluginRegistry(dataCli, entries, pool.PluginRegistryOptions{
+	registry, err := pool.NewPluginRegistry(dataCli, schemaMgr, entries, pool.PluginRegistryOptions{
 		Pool:              toPoolConfig(cfg),
 		Overrides:         toPoolOverrides(cfg.Plugins),
 		CheckInterval:     time.Duration(cfg.RegistryCheckIntervalSeconds) * time.Second,

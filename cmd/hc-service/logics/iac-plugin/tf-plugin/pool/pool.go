@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
@@ -39,6 +41,24 @@ type Options struct {
 	PluginVersion string
 	ExecPath      string
 	Config        PoolConfig
+	SchemaManager *pluginschema.SchemaManager
+}
+
+// Validate checks required fields of Options.
+func (o Options) Validate() error {
+	if o.PluginName == "" {
+		return errors.New("plugin name should not be empty")
+	}
+	if o.PluginVersion == "" {
+		return errors.New("plugin version should not be empty")
+	}
+	if o.ExecPath == "" {
+		return errors.New("plugin exec path should not be empty")
+	}
+	if o.SchemaManager == nil {
+		return errors.New("schema manager should not be nil")
+	}
+	return nil
 }
 
 // PluginPool manages plugin processes for a single Terraform provider plugin.
@@ -47,6 +67,7 @@ type PluginPool struct {
 	pluginVersion string
 	execPath      string
 	cfg           PoolConfig
+	schemaMgr     *pluginschema.SchemaManager
 	now           func() time.Time
 
 	ctx       context.Context
@@ -57,17 +78,15 @@ type PluginPool struct {
 
 	poolLock sync.Mutex
 	procs    map[uint64]*pluginProcess
+	schemas  *executor.RuntimeSchemas
 	closed   bool
 	procSeq  uint64
 }
 
 // NewPluginPool creates a plugin process pool and starts its health/idle check loop.
 func NewPluginPool(opts Options) (*PluginPool, error) {
-	if opts.PluginName == "" {
-		return nil, errors.New("plugin name should not be empty")
-	}
-	if opts.ExecPath == "" {
-		return nil, errors.New("plugin exec path should not be empty")
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
 
 	cfg := opts.Config
@@ -82,6 +101,7 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 		pluginVersion: opts.PluginVersion,
 		execPath:      opts.ExecPath,
 		cfg:           cfg,
+		schemaMgr:     opts.SchemaManager,
 		now:           time.Now,
 		ctx:           ctx,
 		cancel:        cancel,
