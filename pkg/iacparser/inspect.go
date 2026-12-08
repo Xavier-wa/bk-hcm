@@ -619,7 +619,7 @@ func evalStaticValue(expr hclsyntax.Expression) (any, bool, error) {
 	if diags.HasErrors() || !val.IsKnown() {
 		return nil, false, nil
 	}
-	goVal, err := ctyToGo(val)
+	goVal, err := ctyToGo(val, false)
 	if err != nil {
 		return nil, false, err
 	}
