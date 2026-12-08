@@ -78,6 +78,7 @@ type Setting interface {
 	trySetDefault()
 	Validate() error
 	TenantEnable() bool
+	serviceEtcd() (Etcd, bool)
 }
 
 // ApiServerSetting defines api server used setting options.
@@ -119,6 +120,10 @@ func (s ApiServerSetting) Validate() error {
 // TenantEnable get tenant is enabled.
 func (s *ApiServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
+}
+
+func (s *ApiServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
 }
 
 // TaskManagement ...
@@ -230,6 +235,10 @@ func (s *CloudServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
 }
 
+func (s *CloudServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
+}
+
 // DataServiceSetting defines data service used setting options.
 type DataServiceSetting struct {
 	Network     Network      `yaml:"network"`
@@ -285,6 +294,10 @@ func (s DataServiceSetting) Validate() error {
 // TenantEnable get tenant is enabled.
 func (s *DataServiceSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
+}
+
+func (s *DataServiceSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
 }
 
 // HCServiceSetting defines hc service used setting options.
@@ -355,6 +368,10 @@ func (s *HCServiceSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
 }
 
+func (s *HCServiceSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
+}
+
 // AuthServerSetting defines auth server used setting options.
 type AuthServerSetting struct {
 	Network Network      `yaml:"network"`
@@ -409,6 +426,10 @@ func (s AuthServerSetting) Validate() error {
 // TenantEnable get tenant is enabled.
 func (s *AuthServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
+}
+
+func (s *AuthServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
 }
 
 // WebServerSetting defines api server used setting options.
@@ -483,6 +504,10 @@ func (s *WebServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
 }
 
+func (s *WebServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
+}
+
 // LabelSwitch switch for labels
 type LabelSwitch struct {
 	AwsCN bool `json:"awsCN" yaml:"awsCN"`
@@ -547,6 +572,10 @@ func (s *TaskServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
 }
 
+func (s *TaskServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
+}
+
 // AccountServerSetting defines task server used setting options.
 type AccountServerSetting struct {
 	Network        Network              `yaml:"network"`
@@ -602,6 +631,10 @@ func (s *AccountServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
 }
 
+func (s *AccountServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
+}
+
 // IacServerSetting defines iac server used setting options.
 type IacServerSetting struct {
 	Network      Network               `yaml:"network"`
@@ -650,6 +683,10 @@ func (s IacServerSetting) Validate() error {
 // TenantEnable get tenant is enabled.
 func (s *IacServerSetting) TenantEnable() bool {
 	return s.Tenant.Enabled
+}
+
+func (s *IacServerSetting) serviceEtcd() (Etcd, bool) {
+	return s.Service.Etcd, true
 }
 
 // ChangeLogPath ...

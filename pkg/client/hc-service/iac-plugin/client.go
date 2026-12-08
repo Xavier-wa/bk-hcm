@@ -33,6 +33,7 @@ import (
 // Client is hc-service iac plugin api client.
 type Client struct {
 	client rest.ClientInterface
+	router ReplicaRouter
 }
 
 // NewClient create a new hc-service iac plugin api client.
@@ -83,8 +84,11 @@ func (c *Client) GetSchema(kt *kit.Kit, pluginName, pluginVersion string) (*core
 
 // Execute calls POST /execute to create, update, or delete a single resource.
 func (c *Client) Execute(kt *kit.Kit, req *proto.ExecuteReq) (*proto.ExecuteResult, error) {
-	return common.Request[proto.ExecuteReq, proto.ExecuteResult](
-		c.client, rest.POST, kt, req, "/execute")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "execute request is nil")
+	}
+	return requestWithRouter[proto.ExecuteReq, proto.ExecuteResult](
+		c, kt, &req.CommonInstanceReq, req, "/execute")
 }
 
 // GetResult calls POST /result to query the current execution result of an async Execute.
@@ -101,32 +105,47 @@ func (c *Client) Stop(kt *kit.Kit, req *proto.StopReq) (*proto.ExecuteResult, er
 
 // Plan calls POST /plan to preview resource changes without modifying external state.
 func (c *Client) Plan(kt *kit.Kit, req *proto.PlanReq) (*proto.PlanResult, error) {
-	return common.Request[proto.PlanReq, proto.PlanResult](
-		c.client, rest.POST, kt, req, "/plan")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "plan request is nil")
+	}
+	return requestWithRouter[proto.PlanReq, proto.PlanResult](
+		c, kt, &req.CommonInstanceReq, req, "/plan")
 }
 
 // Validate calls POST /validate to validate user configuration against plugin rules.
 func (c *Client) Validate(kt *kit.Kit, req *proto.ValidateReq) (*proto.ValidateResult, error) {
-	return common.Request[proto.ValidateReq, proto.ValidateResult](
-		c.client, rest.POST, kt, req, "/validate")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "validate request is nil")
+	}
+	return requestWithRouter[proto.ValidateReq, proto.ValidateResult](
+		c, kt, &req.CommonInstanceReq, req, "/validate")
 }
 
 // Import calls POST /import to import an existing external resource by import_id.
 func (c *Client) Import(kt *kit.Kit, req *proto.ImportReq) (*proto.StateResult, error) {
-	return common.Request[proto.ImportReq, proto.StateResult](
-		c.client, rest.POST, kt, req, "/import")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "import request is nil")
+	}
+	return requestWithRouter[proto.ImportReq, proto.StateResult](
+		c, kt, &req.CommonInstanceReq, req, "/import")
 }
 
 // Refresh calls POST /refresh to refresh external resource state using saved state.
 func (c *Client) Refresh(kt *kit.Kit, req *proto.RefreshReq) (*proto.StateResult, error) {
-	return common.Request[proto.RefreshReq, proto.StateResult](
-		c.client, rest.POST, kt, req, "/refresh")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "refresh request is nil")
+	}
+	return requestWithRouter[proto.RefreshReq, proto.StateResult](
+		c, kt, &req.CommonInstanceReq, req, "/refresh")
 }
 
 // ReadData calls POST /read_data to query a read-only data source.
 func (c *Client) ReadData(kt *kit.Kit, req *proto.ReadDataReq) (*proto.ReadDataResult, error) {
-	return common.Request[proto.ReadDataReq, proto.ReadDataResult](
-		c.client, rest.POST, kt, req, "/read_data")
+	if req == nil {
+		return nil, errf.New(errf.InvalidParameter, "read_data request is nil")
+	}
+	return requestWithRouter[proto.ReadDataReq, proto.ReadDataResult](
+		c, kt, &req.CommonInstanceReq, req, "/read_data")
 }
 
 // List calls POST /list to paginate resource items under the plugin instance scope.

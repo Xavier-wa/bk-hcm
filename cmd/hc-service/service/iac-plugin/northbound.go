@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 
+	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/errf"
@@ -262,18 +263,19 @@ func (s *svc) List(cts *rest.Contexts) (any, error) {
 	return result, nil
 }
 
-// dispatch 调用北向路由：若请求指向本副本管理的本地 TF 插件，先解析 X-Trigger-Drain 到 common.TriggerDrain；
+// dispatch 调用北向路由：若请求指向本副本管理的本地 TF 插件，先解析 X-Trigger-Drain 写入请求 context；
 // 执行完成后，对本地 TF 插件或返回 IaCPluginPoolNotExecuted 的响应写入 X-Pool-Snap。
 // 第三方HTTP插件请求不受影响
 func dispatch[Req, Resp any](s *svc, cts *rest.Contexts, req *Req, common *proto.CommonInstanceReq,
 	call func(*kit.Kit, *Req) (*Resp, error)) (*Resp, error) {
 
+	kt := cts.Kit
 	isTFPlugin := s.poolRegistry != nil && s.poolRegistry.HasPlugin(common.Plugin)
-	if isTFPlugin {
-		common.TriggerDrain = strings.EqualFold(cts.Request.HeaderParameter(constant.TriggerDrainKey), "true")
+	if isTFPlugin && strings.EqualFold(cts.Request.HeaderParameter(constant.TriggerDrainKey), "true") {
+		kt = kt.NewSubKitWithCtx(pool.WithTriggerDrain(kt.Ctx, true))
 	}
 
-	result, err := call(cts.Kit, req)
+	result, err := call(kt, req)
 	notExecuted := err != nil && errf.Error(err).Code == errf.IaCPluginPoolNotExecuted
 	if isTFPlugin || notExecuted {
 		s.writePoolSnapshot(cts, common, notExecuted)
@@ -304,6 +306,6 @@ func (s *svc) writePoolSnapshot(cts *rest.Contexts, common *proto.CommonInstance
 	if len(snapshot) > 0 {
 		cts.SetHeader(constant.PoolSnapshotKey, string(snapshot))
 	}
-	logs.Infof("northbound pool route finished, plugin: %s, instance: %s, trigger_drain: %t, snap_seq: %d, rid: %s",
-		common.Plugin, common.PluginInstanceID, common.TriggerDrain, seq, cts.Kit.Rid)
+	logs.Infof("northbound pool route finished, plugin: %s, instance: %s, snap_seq: %d, rid: %s",
+		common.Plugin, common.PluginInstanceID, seq, cts.Kit.Rid)
 }

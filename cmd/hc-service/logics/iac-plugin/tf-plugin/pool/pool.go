@@ -125,10 +125,35 @@ type AcquireRequest struct {
 	TriggerDrain bool
 }
 
+type triggerDrainCtxKey struct{}
+
+// WithTriggerDrain 在 context 中标记本次请求在进程池无空位时允许触发驱逐腾位。
+func WithTriggerDrain(ctx context.Context, enabled bool) context.Context {
+	if !enabled {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, triggerDrainCtxKey{}, true)
+}
+
+// TriggerDrainFromContext 读取 context 中是否允许在进程池无空位时触发驱逐腾位。
+func TriggerDrainFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(triggerDrainCtxKey{}).(bool)
+	return enabled
+}
+
 // Acquire acquires a configured process lease without queueing; returns ErrPoolBusy if no slot is available.
 func (p *PluginPool) Acquire(kt *kit.Kit, req AcquireRequest) (*Lease, error) {
 	if kt == nil {
 		return nil, errors.New("kit should not be nil")
+	}
+	if !req.TriggerDrain && TriggerDrainFromContext(kt.Ctx) {
+		req.TriggerDrain = true
 	}
 
 	lease, prep, err := p.tryAcquireLease(req)

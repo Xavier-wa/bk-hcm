@@ -76,6 +76,21 @@ func TenantEnable() bool {
 	return rt.settings.TenantEnable()
 }
 
+// ServiceEtcd returns the current runtime service's etcd configuration when runtime settings are ready.
+func ServiceEtcd() (Etcd, bool) {
+	if rt == nil {
+		return Etcd{}, false
+	}
+	rt.lock.Lock()
+	defer rt.lock.Unlock()
+
+	if !rt.Ready() {
+		return Etcd{}, false
+	}
+
+	return rt.settings.serviceEtcd()
+}
+
 // TestSetting test setting.
 type TestSetting struct {
 }
@@ -96,6 +111,10 @@ func (t TestSetting) Validate() error {
 // TenantEnable get tenant is enabled.
 func (t TestSetting) TenantEnable() bool {
 	return false
+}
+
+func (t TestSetting) serviceEtcd() (Etcd, bool) {
+	return Etcd{}, false
 }
 
 // ApiServer return api server Setting.

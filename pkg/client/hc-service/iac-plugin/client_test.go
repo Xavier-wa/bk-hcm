@@ -20,6 +20,7 @@
 package iacplugin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 
 	coreplugin "hcm/pkg/api/core/plugin"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/kit"
@@ -34,6 +36,7 @@ import (
 	restcli "hcm/pkg/rest/client"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testDiscovery struct {
@@ -218,4 +221,122 @@ func TestNorthboundClient_PostStateAndQueryEndpoints(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "ins-key-hash", keysRes.ProviderInsKey)
 	assert.Equal(t, "cfg-key-hash", keysRes.ProviderConfigKey)
+}
+
+type multiServerDiscovery struct {
+	servers []string
+}
+
+func (d multiServerDiscovery) GetServers() ([]string, error) {
+	return d.servers, nil
+}
+
+type stubReplicaRouter struct {
+	doFn func(ctx context.Context, servers []string, plugin string, resolveKeys KeyResolver, attempt Attempt) error
+}
+
+func (s *stubReplicaRouter) Do(ctx context.Context, servers []string, plugin string, resolveKeys KeyResolver,
+	attempt Attempt) error {
+	return s.doFn(ctx, servers, plugin, resolveKeys, attempt)
+}
+
+func TestRequestWithRouter_FallbackAndReplicaRouting(t *testing.T) {
+	rep1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/hc/iac_plugins/tf/config_keys":
+			writeJSONOK(w, &proto.TFConfigKeysResult{
+				ProviderInsKey:    "ins-key-1",
+				ProviderConfigKey: "cfg-key-1",
+			})
+		case "/api/v1/hc/iac_plugins/execute":
+			w.Header().Set(constant.PoolSnapshotKey, `{"uid":"rep-1","seq":10}`)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    errf.IaCPluginPoolNotExecuted,
+				"message": "pool busy",
+			})
+		default:
+			t.Fatalf("unexpected path on rep1: %s", r.URL.Path)
+		}
+	}))
+	defer rep1.Close()
+
+	rep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v1/hc/iac_plugins/execute", r.URL.Path)
+		assert.Equal(t, "true", r.Header.Get(constant.TriggerDrainKey))
+		writeJSONOK(w, &proto.ExecuteResult{Status: enumor.IaCPluginTaskStatusSucceeded})
+	}))
+	defer rep2.Close()
+
+	httpCli, err := restcli.NewClient(nil)
+	require.NoError(t, err)
+	cap := &restcli.Capability{
+		Client:   httpCli,
+		Discover: multiServerDiscovery{servers: []string{rep1.URL, rep2.URL}},
+	}
+	cli := NewClient(rest.NewClient(cap, "/api/v1/hc/iac_plugins")).WithReplicaRouter(&stubReplicaRouter{
+		doFn: func(ctx context.Context, servers []string, plugin string, resolveKeys KeyResolver,
+			attempt Attempt) error {
+			assert.Equal(t, []string{rep1.URL, rep2.URL}, servers)
+
+			assert.Equal(t, "tencentcloud", plugin)
+			target, keyErr := resolveKeys(ctx)
+			require.NoError(t, keyErr)
+			assert.Equal(t, "ins-key-1", target.ProviderInsKey)
+			assert.Equal(t, "cfg-key-1", target.ProviderConfigKey)
+
+			h1, err1 := attempt(rep1.URL, false)
+			require.Error(t, err1)
+			assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(err1).Code)
+			assert.Equal(t, `{"uid":"rep-1","seq":10}`, h1.Get(constant.PoolSnapshotKey))
+
+			_, err2 := attempt(rep2.URL, true)
+			return err2
+		},
+	})
+
+	t.Run("fallback skips config key resolution", func(t *testing.T) {
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/api/v1/hc/iac_plugins/execute", r.URL.Path)
+			writeJSONOK(w, &proto.ExecuteResult{Status: enumor.IaCPluginTaskStatusSucceeded})
+		}))
+		defer fallbackSrv.Close()
+
+		fallbackCap := &restcli.Capability{
+			Client:   httpCli,
+			Discover: multiServerDiscovery{servers: []string{fallbackSrv.URL}},
+		}
+		fallbackCli := NewClient(rest.NewClient(fallbackCap, "/api/v1/hc/iac_plugins")).
+			WithReplicaRouter(&stubReplicaRouter{
+				doFn: func(_ context.Context, servers []string, plugin string, _ KeyResolver, attempt Attempt) error {
+					assert.Equal(t, "bkcmdb", plugin)
+					_, callErr := attempt(servers[0], false)
+					return callErr
+				},
+			})
+		res, err := fallbackCli.Execute(kit.New(), &proto.ExecuteReq{
+			CommonInstanceReq: proto.CommonInstanceReq{
+				Plugin:           "bkcmdb",
+				PluginInstanceID: "inst-1",
+				TypeName:         "bkcmdb_host",
+			},
+			Config: map[string]any{"a": 1},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, res.Status)
+	})
+
+	t.Run("tf routing retries with trigger drain", func(t *testing.T) {
+		res, err := cli.Execute(kit.New(), &proto.ExecuteReq{
+			CommonInstanceReq: proto.CommonInstanceReq{
+				Plugin:           "tencentcloud",
+				PluginInstanceID: "inst-1",
+				TypeName:         "tencentcloud_instance",
+				ProviderConfig:   map[string]any{"region": "ap-guangzhou"},
+			},
+			Config: map[string]any{"name": "demo"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, res.Status)
+	})
 }

@@ -98,6 +98,16 @@ type Client struct {
 	requestDuration *prometheus.HistogramVec
 }
 
+// BaseURL returns the normalized base path of this client.
+func (r *Client) BaseURL() string {
+	return r.baseURL
+}
+
+// Capability returns the underlying HTTP client and discovery capability.
+func (r *Client) Capability() *client.Capability {
+	return r.capability
+}
+
 // Verb get request.
 func (r *Client) Verb(verb VerbType) *Request {
 	return &Request{
