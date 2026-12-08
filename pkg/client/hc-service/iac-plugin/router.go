@@ -29,6 +29,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"hcm/pkg/api/core"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
@@ -37,42 +39,49 @@ import (
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/kit"
+	"hcm/pkg/logs"
 	"hcm/pkg/rest"
 	restcli "hcm/pkg/rest/client"
+	"hcm/pkg/runtime/shutdown"
 )
 
-// RouteTarget 描述一次 TF 插件请求副本选址所需的目标标识。
-type RouteTarget struct {
-	Plugin            string
-	ProviderInsKey    string
-	ProviderConfigKey string
+// routeTarget 描述一次 TF 插件请求副本选址所需的目标标识。
+type routeTarget struct {
+	plugin            string
+	providerInsKey    string
+	providerConfigKey string
 }
 
-// KeyResolver 延迟解析 TF 插件的 provider 实例与配置标识。
-// 仅当路由器确认该插件存在进程池快照时才按需调用，HTTP 插件或无快照兜底路径不会触发额外 RPC。
-type KeyResolver func(ctx context.Context) (RouteTarget, error)
+// keyResolver 延迟解析 TF 插件的 provider 实例与配置标识。
+// 仅当选址器确认该插件存在进程池快照时才按需调用，HTTP 插件或无快照兜底路径不会触发额外 RPC。
+type keyResolver func(ctx context.Context) (routeTarget, error)
 
-// Attempt 向指定 hc-service 副本 url 发起一次请求；triggerDrain 为 true 时需携带 X-Trigger-Drain 请求头。
-// 无论请求成功或失败，只要收到 HTTP 响应，均应返回响应头供路由器更新进程池快照。
-type Attempt func(url string, triggerDrain bool) (http.Header, error)
+// attemptFunc 向指定 hc-service 副本 url 发起一次请求；triggerDrain 为 true 时需携带 X-Trigger-Drain 请求头。
+// 无论请求成功或失败，只要收到 HTTP 响应，均应返回响应头供选址器更新进程池快照。
+type attemptFunc func(url string, triggerDrain bool) (http.Header, error)
 
-// ReplicaRouter 负责为北向插件请求选择目标 hc-service 副本，并在找不到快照时执行兜底发送或未执行时重试。
-// HTTP 与 TF 插件统一经过该入口，路由器按本地快照自然区分，无需调用方传入协议类型。
-type ReplicaRouter interface {
-	Do(ctx context.Context, servers []string, plugin string, resolveKeys KeyResolver, attempt Attempt) error
+type routerLoader struct {
+	selector atomic.Pointer[replicaSelector]
+	mu       sync.Mutex
+	failAt   time.Time
 }
 
-var (
-	replicaRouterMu sync.Mutex
-	Router   ReplicaRouter
-)
+var defaultRouter routerLoader
 
-func getReplicaRouter() ReplicaRouter {
-	replicaRouterMu.Lock()
-	defer replicaRouterMu.Unlock()
+func (l *routerLoader) get() *replicaSelector {
+	if s := l.selector.Load(); s != nil {
+		return s
+	}
 
-	if Router != nil {
-		return Router
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if s := l.selector.Load(); s != nil {
+		return s
+	}
+	// etcdCfg.ToConfig() 开启了 grpc.WithBlock()，建连失败后冷却一段时间，避免后续每次请求都卡在建连超时上。
+	if !l.failAt.IsZero() && time.Since(l.failAt) < constant.IaCPluginReplicaInitRetryInterval {
+		return nil
 	}
 
 	etcdCfg, ok := cc.ServiceEtcd()
@@ -80,38 +89,41 @@ func getReplicaRouter() ReplicaRouter {
 		return nil
 	}
 
-	// TODO: 路由模块实现完成后，在此基于 etcdCfg 懒初始化进程级 ReplicaRouter 并注册退出关闭。
-	_ = etcdCfg
-	return nil
-}
-
-// WithReplicaRouter 返回挂载指定副本路由器的 Client 浅拷贝，优先于进程级路由器（主要用于单测注入）。
-func (c *Client) WithReplicaRouter(router ReplicaRouter) *Client {
-	if c == nil {
+	cfg, err := etcdCfg.ToConfig()
+	if err != nil {
+		l.failAt = time.Now()
+		logs.Errorf("build etcd config for iac plugin replica selector failed, err: %v", err)
 		return nil
 	}
-	clone := *c
-	clone.router = router
-	return &clone
-}
 
-func (c *Client) resolveRouter() ReplicaRouter {
-	if c.router != nil {
-		return c.router
+	selector, err := newReplicaSelector(cfg)
+	if err != nil {
+		l.failAt = time.Now()
+		logs.Errorf("init iac plugin replica selector failed, err: %v", err)
+		return nil
 	}
-	return getReplicaRouter()
+
+	notifier := shutdown.AddNotifier()
+	go func() {
+		<-notifier.Signal
+		defer notifier.Done()
+		selector.Close()
+	}()
+
+	l.selector.Store(selector)
+	return selector
 }
 
-// requestWithRouter 统一转发北向执行类请求：存在路由器时交由路由器选址或兜底发送，否则直接走原有轮询。
+// requestWithRouter 统一转发北向执行类请求：存在副本选址器时交由选址器路由或兜底发送，否则直接走原有轮询。
 func requestWithRouter[Req, Resp any](c *Client, kt *kit.Kit, commonReq *proto.CommonInstanceReq,
 	req *Req, subPath string) (*Resp, error) {
 
-	router := c.resolveRouter()
-	if router == nil {
+	selector := defaultRouter.get()
+	if selector == nil {
 		return common.Request[Req, Resp](c.client, rest.POST, kt, req, subPath)
 	}
 
-	return requestViaRouter[Req, Resp](c, router, kt, commonReq, req, subPath)
+	return requestViaRouter[Req, Resp](c, selector, kt, commonReq, req, subPath)
 }
 
 func (c *Client) discoverReplicas() (*rest.Client, []string, error) {
@@ -130,7 +142,7 @@ func (c *Client) discoverReplicas() (*rest.Client, []string, error) {
 	return rc, servers, nil
 }
 
-func requestViaRouter[Req, Resp any](c *Client, router ReplicaRouter, kt *kit.Kit,
+func requestViaRouter[Req, Resp any](c *Client, selector *replicaSelector, kt *kit.Kit,
 	commonReq *proto.CommonInstanceReq, req *Req, subPath string) (*Resp, error) {
 
 	if kt == nil {
@@ -157,7 +169,7 @@ func requestViaRouter[Req, Resp any](c *Client, router ReplicaRouter, kt *kit.Ki
 		ctx = context.Background()
 	}
 
-	resolveKeys := func(resolveCtx context.Context) (RouteTarget, error) {
+	resolveKeys := func(resolveCtx context.Context) (routeTarget, error) {
 		keyKit := kt
 		if resolveCtx != nil {
 			keyKit = kt.NewSubKitWithCtx(resolveCtx)
@@ -168,17 +180,17 @@ func requestViaRouter[Req, Resp any](c *Client, router ReplicaRouter, kt *kit.Ki
 			ProviderConfig:   commonReq.ProviderConfig,
 		})
 		if keyErr != nil {
-			return RouteTarget{}, keyErr
+			return routeTarget{}, keyErr
 		}
-		return RouteTarget{
-			Plugin:            commonReq.Plugin,
-			ProviderInsKey:    keys.ProviderInsKey,
-			ProviderConfigKey: keys.ProviderConfigKey,
+		return routeTarget{
+			plugin:            commonReq.Plugin,
+			providerInsKey:    keys.ProviderInsKey,
+			providerConfigKey: keys.ProviderConfigKey,
 		}, nil
 	}
 
 	var result *Resp
-	err = router.Do(ctx, servers, commonReq.Plugin, resolveKeys,
+	err = selector.Do(ctx, servers, commonReq.Plugin, resolveKeys,
 		func(replicaURL string, triggerDrain bool) (http.Header, error) {
 			resp, header, callErr := postReplica[Resp](kt, replicaPostReq{
 				httpCli:      httpCli,

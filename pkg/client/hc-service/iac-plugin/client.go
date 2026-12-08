@@ -33,7 +33,6 @@ import (
 // Client is hc-service iac plugin api client.
 type Client struct {
 	client rest.ClientInterface
-	router ReplicaRouter
 }
 
 // NewClient create a new hc-service iac plugin api client.
