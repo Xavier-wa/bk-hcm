@@ -46,6 +46,9 @@ type PluginRegistryOptions struct {
 	Overrides         map[string]PoolOverride
 	CheckInterval     time.Duration
 	MaxTotalProcesses int
+	// UID 与 URL 是本副本服务注册使用的 uid 与地址，写入副本快照。
+	UID string
+	URL string
 }
 
 func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
@@ -101,6 +104,8 @@ type PluginRegistry struct {
 	mu     sync.RWMutex
 	pools  map[string]*PluginPool
 	closed bool
+
+	snapshot *snapshotManager
 }
 
 // NewPluginRegistry validates pool options and creates a PluginRegistry.
@@ -117,6 +122,11 @@ func NewPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaMana
 		return nil, err
 	}
 
+	snapMgr, err := newSnapshotManager(opts.UID, opts.URL)
+	if err != nil {
+		return nil, fmt.Errorf("build initial pool snapshot failed: %w", err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	return &PluginRegistry{
 		dataCli:   dataCli,
@@ -126,7 +136,27 @@ func NewPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaMana
 		ctx:       ctx,
 		cancel:    cancel,
 		pools:     make(map[string]*PluginPool),
+		snapshot:  snapMgr,
 	}, nil
+}
+
+// Snapshot returns the cached replica snapshot seq and encoded JSON bytes.
+// Callers must not modify the returned byte slice.
+func (r *PluginRegistry) Snapshot() (int64, []byte) {
+	return r.snapshot.get()
+}
+
+// RefreshSnapshot collects current pool snapshots, updates the cached replica snapshot if changed,
+// and returns the latest seq and encoded JSON bytes.
+func (r *PluginRegistry) RefreshSnapshot() (int64, []byte, error) {
+	r.mu.RLock()
+	snaps := make(map[string]coreplugin.PoolSnapshot, len(r.pools))
+	for name, p := range r.pools {
+		snaps[name] = p.Snapshot()
+	}
+	r.mu.RUnlock()
+
+	return r.snapshot.rebuild(snaps)
 }
 
 // StartSync runs an initial sync and starts the background loop that creates or closes pools based on enabled plugins.

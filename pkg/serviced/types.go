@@ -22,6 +22,9 @@ package serviced
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"time"
 
 	"hcm/pkg/cc"
@@ -72,6 +75,12 @@ func (so ServiceOption) Validate() error {
 	}
 
 	return nil
+}
+
+// URL returns the address of the service, which is registered to etcd as ServerInfo.URL.
+func (so ServiceOption) URL() string {
+	u := url.URL{Scheme: so.Scheme, Host: net.JoinHostPort(so.IP, strconv.Itoa(int(so.Port)))}
+	return u.String()
 }
 
 // NewServiceOption generate a service option.

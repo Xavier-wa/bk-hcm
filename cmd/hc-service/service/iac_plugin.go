@@ -31,6 +31,7 @@ import (
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/register"
+	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/report"
 	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/pkg/api/core"
 	"hcm/pkg/cc"
@@ -39,11 +40,14 @@ import (
 	"hcm/pkg/lock"
 	"hcm/pkg/logs"
 	"hcm/pkg/runtime/shutdown"
+	"hcm/pkg/serviced"
 	cvt "hcm/pkg/tools/converter"
 )
 
 // iacPluginManager 汇总 IaC 插件在 hc-service 内的组件与运行期生命周期。
 type iacPluginManager struct {
+	// uid 是本副本服务注册使用的 uid，进程池快照的 etcd key 以它结尾。
+	uid string
 	// plugins 启动时从本地目录扫描到的 tf 插件（以插件名为 key），之后只读。
 	plugins map[string]discovery.PluginEntry
 	// ready 为 true 表示 IaC 插件已注册完成，可以接收流量；在此之前 /healthz 返回 503，/alivez 不受影响。
@@ -54,6 +58,8 @@ type iacPluginManager struct {
 	tfRegister   *register.Service
 	httpPlugin   *httpplugin.Service
 	poolRegistry *pool.PluginRegistry
+	// snapshotReporter 上报进程池快照，未启用进程池或启动失败时为 nil。
+	snapshotReporter *report.Reporter
 
 	// checkers 运行期周期检查实现列表（tf 插件版本检查、http 插件巡检）。
 	checkers []check.Checker
@@ -63,7 +69,7 @@ type iacPluginManager struct {
 
 // initIaCPlugin 扫描本地 tf 插件目录，并初始化插件注册、Schema 同步、http 插件与 tf 进程池。
 // 目录不合法、网关 TLS 配置错误、etcd 配置错误或池参数不合法时返回错误，进程不应启动服务。
-func (s *Service) initIaCPlugin() error {
+func (s *Service) initIaCPlugin(svcOpt serviced.ServiceOption) error {
 	cfg := cc.HCService().IaCPlugin
 
 	entries, err := discovery.Scan(cfg.TF.PluginDir)
@@ -88,7 +94,7 @@ func (s *Service) initIaCPlugin() error {
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, 0)
 
 	// 初始化插件进程池
-	poolRegistry, err := newPluginRegistry(dataCli, schemaMgr, entries)
+	poolRegistry, err := newPluginRegistry(dataCli, schemaMgr, entries, svcOpt)
 	if err != nil {
 		schemaMgr.Close()
 		return err
@@ -131,6 +137,7 @@ func (s *Service) initIaCPlugin() error {
 		tfRegister:   tfRegister,
 		httpPlugin:   httpPlugin,
 		poolRegistry: poolRegistry,
+		uid:          svcOpt.Uid,
 		checkers:     checkers,
 	}
 	return nil
@@ -174,7 +181,7 @@ func (s *Service) StartPluginTasks() {
 // newPluginRegistry 创建 tf 插件进程池的索引（pool.PluginRegistry），此时不建池。池参数不合法时返回错误，进程不应启动服务。
 // 开关关闭或没有本地 tf 插件时不创建。
 func newPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaManager,
-	entries map[string]discovery.PluginEntry) (*pool.PluginRegistry, error) {
+	entries map[string]discovery.PluginEntry, svcOpt serviced.ServiceOption) (*pool.PluginRegistry, error) {
 
 	cfg := cc.HCService().IaCPlugin.TF.Pool
 	if !cfg.Enabled || len(entries) == 0 {
@@ -186,6 +193,8 @@ func newPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaMana
 		Overrides:         toPoolOverrides(cfg.Plugins),
 		CheckInterval:     time.Duration(cfg.RegistryCheckIntervalSeconds) * time.Second,
 		MaxTotalProcesses: cfg.MaxTotalProcesses,
+		UID:               svcOpt.Uid,
+		URL:               svcOpt.URL(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("new plugin pool registry failed, err: %v", err)
@@ -230,6 +239,33 @@ func toPoolOverrides(plugins map[string]cc.IaCPluginPoolOverride) map[string]poo
 func (s *Service) StartPluginPools() {
 	if s.iacPlugin.poolRegistry != nil {
 		s.iacPlugin.poolRegistry.StartSync()
+	}
+}
+
+// StartSnapshotReport 开始把进程池快照周期性上报到 etcd。上报失败不影响主服务，只记日志。
+func (s *Service) StartSnapshotReport() {
+	if s.iacPlugin.poolRegistry == nil {
+		return
+	}
+
+	etcdCfg, err := cc.HCService().Service.Etcd.ToConfig()
+	if err != nil {
+		logs.Errorf("get etcd config for pool snapshot report failed, err: %v", err)
+		return
+	}
+
+	reporter, err := report.Start(etcdCfg, s.iacPlugin.uid, s.iacPlugin.poolRegistry)
+	if err != nil {
+		logs.Errorf("start pool snapshot report failed, err: %v", err)
+		return
+	}
+	s.iacPlugin.snapshotReporter = reporter
+}
+
+// StopSnapshotReport 停止快照上报并主动撤销 etcd 快照租约，应在服务摘流阶段最先调用。
+func (s *Service) StopSnapshotReport() {
+	if s.iacPlugin != nil && s.iacPlugin.snapshotReporter != nil {
+		s.iacPlugin.snapshotReporter.Stop()
 	}
 }
 

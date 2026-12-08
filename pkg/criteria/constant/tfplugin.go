@@ -86,3 +86,19 @@ const (
 	// TFPluginPoolCloseTimeout 关闭进程池的最长等待时间
 	TFPluginPoolCloseTimeout = 20 * time.Second
 )
+
+// TF 插件进程池副本快照与上报常量
+const (
+	// TFPluginPoolSnapshotKeyPrefix 各副本进程池快照在 etcd 中的路径前缀
+	TFPluginPoolSnapshotKeyPrefix = "/hcm/iac-plugin/pool-snapshot/"
+	// TFPluginPoolSnapshotLeaseTTL 快照在 etcd 中的租约秒数
+	TFPluginPoolSnapshotLeaseTTL = 10
+	// TFPluginPoolSnapshotReportInterval 周期性刷新并上报快照的间隔
+	TFPluginPoolSnapshotReportInterval = time.Second
+	// TFPluginPoolSnapshotRequestTimeout 快照上报单次 etcd 请求超时时间
+	TFPluginPoolSnapshotRequestTimeout = 3 * time.Second
+	// TFPluginPoolSnapshotReportSuccess 快照上报成功结果标签值
+	TFPluginPoolSnapshotReportSuccess = "success"
+	// TFPluginPoolSnapshotReportFailure 快照上报失败结果标签值
+	TFPluginPoolSnapshotReportFailure = "failure"
+)

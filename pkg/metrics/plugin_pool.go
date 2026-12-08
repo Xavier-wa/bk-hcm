@@ -37,9 +37,10 @@ const (
 )
 
 type pluginPoolMetric struct {
-	acquireTotal *prometheus.CounterVec
-	leaseHold    *prometheus.HistogramVec
-	drainTotal   *prometheus.CounterVec
+	acquireTotal   *prometheus.CounterVec
+	leaseHold      *prometheus.HistogramVec
+	drainTotal     *prometheus.CounterVec
+	snapshotReport *prometheus.CounterVec
 }
 
 var (
@@ -76,6 +77,14 @@ func initPluginPoolMetric() {
 		}, []string{labelPlugin})
 		Register().MustRegister(m.drainTotal)
 
+		m.snapshotReport = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: PluginPoolSubSys,
+			Name:      "snapshot_report_total",
+			Help:      "the total pool snapshot writes to etcd, by result.",
+		}, []string{labelResult})
+		Register().MustRegister(m.snapshotReport)
+
 		pluginPool = m
 	})
 }
@@ -96,6 +105,12 @@ func ObservePluginPoolLeaseHold(plugin string, hold time.Duration) {
 func IncPluginPoolDrain(plugin string) {
 	initPluginPoolMetric()
 	pluginPool.drainTotal.WithLabelValues(plugin).Inc()
+}
+
+// IncPluginPoolSnapshotReport records one pool snapshot write to etcd.
+func IncPluginPoolSnapshotReport(result string) {
+	initPluginPoolMetric()
+	pluginPool.snapshotReport.WithLabelValues(result).Inc()
 }
 
 // PluginPoolStats represents a point-in-time snapshot of a plugin process pool.

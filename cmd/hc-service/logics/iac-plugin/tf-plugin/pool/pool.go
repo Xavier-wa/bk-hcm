@@ -25,7 +25,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
@@ -74,7 +73,6 @@ type PluginPool struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeDone chan struct{}
-	snapshot  atomic.Pointer[PoolSnapshot]
 
 	poolLock sync.Mutex
 	procs    map[uint64]*pluginProcess
@@ -112,10 +110,8 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 		logs.Errorf("register plugin %s pool stats metrics failed, err: %v", p.pluginName, err)
 	}
 
-	p.refreshSnapshot()
-	p.wg.Add(2)
+	p.wg.Add(1)
 	go p.checkLoop()
-	go p.snapshotLoop()
 	return p, nil
 }
 
@@ -324,7 +320,6 @@ func (p *PluginPool) beginClose() <-chan struct{} {
 	}
 	p.closed = true
 	p.closeDone = make(chan struct{})
-	p.snapshot.Store(&PoolSnapshot{})
 	logs.Infof("plugin %s process pool is closing", p.pluginName)
 	if p.cancel != nil {
 		p.cancel()

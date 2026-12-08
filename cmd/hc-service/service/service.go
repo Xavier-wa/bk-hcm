@@ -86,7 +86,7 @@ type Service struct {
 }
 
 // NewService create a service instance.
-func NewService(sd serviced.ServiceDiscover) (*Service, error) {
+func NewService(sd serviced.ServiceDiscover, svcOpt serviced.ServiceOption) (*Service, error) {
 	cli, err := restcli.NewClient(nil)
 	if err != nil {
 		return nil, err
@@ -111,7 +111,7 @@ func NewService(sd serviced.ServiceDiscover) (*Service, error) {
 		sd:           sd,
 	}
 
-	if err = svr.initIaCPlugin(); err != nil {
+	if err = svr.initIaCPlugin(svcOpt); err != nil {
 		return nil, err
 	}
 

@@ -20,62 +20,37 @@
 package pool
 
 import (
+	"encoding/json"
+	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	coreplugin "hcm/pkg/api/core/plugin"
 	cvt "hcm/pkg/tools/converter"
 )
 
-const snapshotRefreshInterval = time.Second
-
-// PoolSnapshot 是单个插件进程池的只读路由快照，不包含原始配置或凭据。
-type PoolSnapshot struct {
-	// IdleProcess 未占槽数加上可认领的未绑定进程数。
-	IdleProcess int `json:"idle_process"`
-	// IdleInstances 存在可重配空闲进程的绑定实例 key 列表（已去重）。
-	IdleInstances []string `json:"idle_instances,omitempty"`
-	// Identities 可复用或未过期准备中的有效配置 key 到最高 inflight 的映射（准备中计 0）。
-	Identities map[string]int `json:"identities,omitempty"`
-	// Drainable 表示当前是否满足 P5 腾位资格。
-	Drainable bool `json:"drainable"`
-}
-
-func (p *PluginPool) snapshotLoop() {
-	defer p.wg.Done()
-
-	ticker := time.NewTicker(snapshotRefreshInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case <-ticker.C:
-			p.refreshSnapshot()
-		}
-	}
-}
-
-func (p *PluginPool) refreshSnapshot() {
+// Snapshot returns the current read-only routing snapshot of this plugin pool.
+func (p *PluginPool) Snapshot() coreplugin.PoolSnapshot {
 	p.poolLock.Lock()
-	s := p.buildSnapshotLocked(p.now())
-	p.poolLock.Unlock()
-
-	p.snapshot.Store(&s)
+	defer p.poolLock.Unlock()
+	return p.buildSnapshotLocked(p.now())
 }
 
-func (p *PluginPool) buildSnapshotLocked(now time.Time) PoolSnapshot {
+func (p *PluginPool) buildSnapshotLocked(now time.Time) coreplugin.PoolSnapshot {
 	if p.closed {
-		return PoolSnapshot{}
+		return coreplugin.PoolSnapshot{}
 	}
 
-	s := PoolSnapshot{
+	s := coreplugin.PoolSnapshot{
 		IdleProcess: max(0, p.cfg.MaxProcesses-len(p.procs)),
 		Identities:  make(map[string]int),
 	}
 	idleInstances := make(map[string]struct{})
 
 	for _, proc := range p.procs {
+		s.Inflight += proc.inflight
 		if proc.unbound() {
 			s.IdleProcess++
 		}
@@ -100,4 +75,75 @@ func (p *PluginPool) buildSnapshotLocked(now time.Time) PoolSnapshot {
 
 	s.Drainable = p.pickDrain(now) != nil
 	return s
+}
+
+func poolSnapshotEqual(a, b coreplugin.PoolSnapshot) bool {
+	return a.IdleProcess == b.IdleProcess &&
+		a.Drainable == b.Drainable &&
+		a.Inflight == b.Inflight &&
+		slices.Equal(a.IdleInstances, b.IdleInstances) &&
+		maps.Equal(a.Identities, b.Identities)
+}
+
+type encodedSnapshot struct {
+	seq  int64
+	data []byte
+}
+
+// snapshotManager 维护副本级池快照的缓存与单调递增序号。
+type snapshotManager struct {
+	uid string
+	url string
+
+	mu        sync.Mutex
+	seq       int64
+	lastPools map[string]coreplugin.PoolSnapshot
+	cache     atomic.Pointer[encodedSnapshot]
+}
+
+func newSnapshotManager(uid, url string) (*snapshotManager, error) {
+	m := &snapshotManager{
+		uid: uid,
+		url: url,
+		seq: time.Now().UnixNano(),
+	}
+	if _, _, err := m.rebuild(nil); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *snapshotManager) get() (int64, []byte) {
+	s := m.cache.Load()
+	return s.seq, s.data
+}
+
+// rebuild 汇总各池快照并按需更新缓存。仅当内容相比上次实际变化（或首次初始化）时才递增 seq 并重新编码。
+func (m *snapshotManager) rebuild(poolSnaps map[string]coreplugin.PoolSnapshot) (int64, []byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cur := m.cache.Load(); cur != nil && maps.EqualFunc(m.lastPools, poolSnaps, poolSnapshotEqual) {
+		return cur.seq, cur.data, nil
+	}
+
+	snap := coreplugin.ReplicaSnapshot{
+		UID:   m.uid,
+		URL:   m.url,
+		Pools: make(map[string]coreplugin.PoolSnapshot, len(poolSnaps)),
+	}
+	for name, ps := range poolSnaps {
+		snap.TotalRequests += ps.Inflight
+		snap.Pools[name] = ps
+	}
+
+	m.seq++
+	snap.Seq = m.seq
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return 0, nil, err
+	}
+	m.lastPools = snap.Pools
+	m.cache.Store(&encodedSnapshot{seq: snap.Seq, data: data})
+	return snap.Seq, data, nil
 }
