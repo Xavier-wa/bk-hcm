@@ -1084,6 +1084,15 @@ func assertResolvedConfigKeys(t *testing.T, r *Service, kt *kit.Kit) {
 			Plugin: "tcloud", PluginInstanceID: id, TypeName: "tcloud_host", ProviderConfig: extra,
 		}, enumor.IaCPluginOperationPlan)
 		require.NoError(t, err)
+
+		res, err := r.GetTFConfigKeys(kt, &proto.TFConfigKeysReq{
+			PluginName:       "tcloud",
+			PluginInstanceID: id,
+			ProviderConfig:   extra,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ctx.ProviderInsKey, res.ProviderInsKey)
+		assert.Equal(t, ctx.ProviderConfigKey, res.ProviderConfigKey)
 		return ctx
 	}
 

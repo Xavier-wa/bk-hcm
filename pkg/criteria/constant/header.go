@@ -54,3 +54,10 @@ const (
 	// WebSourceAppCode app code for web source
 	WebSourceAppCode = "hcm-web-server"
 )
+
+const (
+	// PoolSnapshotKey 是 hc-service 北向响应头，值为本副本的进程池快照 JSON。
+	PoolSnapshotKey = "X-Pool-Snap"
+	// TriggerDrainKey 是北向请求头，值为 true 时进程池没有位置会尝试腾位。
+	TriggerDrainKey = "X-Trigger-Drain"
+)

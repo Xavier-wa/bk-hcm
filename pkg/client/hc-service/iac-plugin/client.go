@@ -58,6 +58,14 @@ func (c *Client) UpdateHTTP(kt *kit.Kit, req *proto.HTTPUpdateReq) (*proto.HTTPP
 		"/http/update")
 }
 
+// GetTFConfigKeys 计算 TF 插件进程池路由 key。
+func (c *Client) GetTFConfigKeys(kt *kit.Kit,
+	req *proto.TFConfigKeysReq) (*proto.TFConfigKeysResult, error) {
+
+	return common.Request[proto.TFConfigKeysReq, proto.TFConfigKeysResult](
+		c.client, rest.POST, kt, req, "/tf/config_keys")
+}
+
 // Health calls GET /health to probe plugin liveness and return plugin_version.
 func (c *Client) Health(kt *kit.Kit, pluginName string) (*proto.HealthResult, error) {
 	params := map[string]string{"plugin": pluginName}

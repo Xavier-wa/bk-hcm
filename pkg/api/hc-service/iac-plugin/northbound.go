@@ -110,6 +110,8 @@ type CommonInstanceReq struct {
 	TypeName string `json:"type_name"`
 	// ProviderConfig is the optional extra provider config overriding same-name instance properties.
 	ProviderConfig map[string]any `json:"provider_config,omitempty"`
+	// TriggerDrain 来自请求头 X-Trigger-Drain，进程池没有位置时尝试腾位，不属于请求体。
+	TriggerDrain bool `json:"-"`
 }
 
 // Validate validates CommonInstanceReq fields.

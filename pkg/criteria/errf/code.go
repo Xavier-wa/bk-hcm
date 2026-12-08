@@ -79,4 +79,7 @@ const (
 
 	// ClbTopoResExceedErr clb拓扑资源查询超限
 	ClbTopoResExceedErr int32 = 2000026
+
+	// IaCPluginPoolNotExecuted IaC 插件进程池无法处理请求，请求未执行，调用方可换副本重试
+	IaCPluginPoolNotExecuted int32 = 2000027
 )

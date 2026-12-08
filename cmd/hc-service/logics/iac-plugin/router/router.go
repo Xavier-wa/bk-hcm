@@ -122,32 +122,10 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		return nil, err
 	}
 
-	insProps, err := s.getInstanceProperties(kt, commonReq.Plugin, commonReq.PluginInstanceID)
+	props, insKey, configKey, err := s.resolveProviderConfig(kt, targetPlugin, schema,
+		commonReq.PluginInstanceID, commonReq.ProviderConfig)
 	if err != nil {
 		return nil, err
-	}
-
-	props := insProps
-	if len(commonReq.ProviderConfig) > 0 {
-		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
-			return nil, errf.Newf(errf.Aborted,
-				"provider schema block is empty for plugin %s@%s", commonReq.Plugin, targetPlugin.PluginVersion)
-		}
-		props, err = plugininst.MergeAndValidateProviderConfig(
-			schema.ConfigSchema.Block, props, commonReq.ProviderConfig)
-		if err != nil {
-			logs.Errorf("merge and validate provider_config failed, err: %v, plugin: %s@%s, instance: %s, rid: %s",
-				err, commonReq.Plugin, targetPlugin.PluginVersion, commonReq.PluginInstanceID, kt.Rid)
-			return nil, err
-		}
-	}
-
-	var insKey, configKey string
-	if targetPlugin.Protocol == enumor.IaCPluginProtocolTFProvider {
-		insKey, configKey, err = plugininst.GetProviderConfigKeys(insProps, props)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	return &RouteContext{
@@ -157,6 +135,79 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		ProviderInsKey:    insKey,
 		ProviderConfigKey: configKey,
 	}, nil
+}
+
+// GetTFConfigKeys merges and validates provider_config against the plugin instance
+// and returns the routing keys for TF process pool selection.
+func (s *Service) GetTFConfigKeys(kt *kit.Kit,
+	req *proto.TFConfigKeysReq) (*proto.TFConfigKeysResult, error) {
+
+	targetPlugin, err := s.getEnabledTargetPlugin(kt, req.PluginName)
+	if err != nil {
+		return nil, err
+	}
+	if targetPlugin.Protocol != enumor.IaCPluginProtocolTFProvider {
+		return nil, errf.Newf(errf.InvalidParameter,
+			"plugin %s protocol %s does not support tf config keys",
+			req.PluginName, targetPlugin.Protocol)
+	}
+
+	schema, err := s.schemaMgr.GetSchema(kt, coreplugin.PluginInfo{
+		Name:    req.PluginName,
+		Version: targetPlugin.PluginVersion,
+	})
+	if err != nil {
+		logs.Errorf("get active schema for plugin %s@%s failed, err: %v, rid: %s",
+			req.PluginName, targetPlugin.PluginVersion, err, kt.Rid)
+		return nil, err
+	}
+
+	_, insKey, configKey, err := s.resolveProviderConfig(kt, targetPlugin, schema,
+		req.PluginInstanceID, req.ProviderConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return &proto.TFConfigKeysResult{
+		ProviderInsKey:    insKey,
+		ProviderConfigKey: configKey,
+	}, nil
+}
+
+func (s *Service) resolveProviderConfig(kt *kit.Kit, targetPlugin *coreplugin.IaCPlugin,
+	schema *coreplugin.PluginSchema, instanceID string, providerConfig map[string]any) (
+	map[string]any, string, string, error) {
+
+	pluginName := targetPlugin.PluginName
+	insProps, err := s.getInstanceProperties(kt, pluginName, instanceID)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	props := insProps
+	if len(providerConfig) > 0 {
+		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
+			logs.Errorf("provider config schema block is nil, plugin: %s@%s, instance_id: %s, rid: %s",
+				pluginName, targetPlugin.PluginVersion, instanceID, kt.Rid)
+			return nil, "", "", errf.Newf(errf.Aborted, "plugin %s@%s provider config schema block is nil",
+				pluginName, targetPlugin.PluginVersion)
+		}
+		props, err = plugininst.MergeAndValidateProviderConfig(schema.ConfigSchema.Block, props, providerConfig)
+		if err != nil {
+			logs.Errorf("merge and validate provider_config failed, err: %v, plugin: %s@%s, instance_id: %s, rid: %s",
+				err, pluginName, targetPlugin.PluginVersion, instanceID, kt.Rid)
+			return nil, "", "", err
+		}
+	}
+
+	var insKey, configKey string
+	if targetPlugin.Protocol == enumor.IaCPluginProtocolTFProvider {
+		insKey, configKey, err = plugininst.GetProviderConfigKeys(insProps, props)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+	return props, insKey, configKey, nil
 }
 
 // getTargetPlugin 解析目标插件版本记录：

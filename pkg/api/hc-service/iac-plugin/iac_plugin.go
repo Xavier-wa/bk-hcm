@@ -24,6 +24,7 @@ package iacplugin
 import (
 	"errors"
 	"regexp"
+	"strings"
 
 	coreplugin "hcm/pkg/api/core/plugin"
 	"hcm/pkg/criteria/enumor"
@@ -121,4 +122,39 @@ type HTTPPluginResult struct {
 	PluginName    string                `json:"plugin_name"`
 	PluginVersion string                `json:"plugin_version"`
 	State         enumor.IaCPluginState `json:"state"`
+}
+
+// TFConfigKeysReq 计算 TF 插件进程池路由 key 请求。
+type TFConfigKeysReq struct {
+	// PluginName is the globally unique plugin name.
+	PluginName string `json:"plugin_name" validate:"required"`
+	// PluginInstanceID is the plugin instance ID in iac_plugin_instance.
+	PluginInstanceID string `json:"plugin_instance_id" validate:"required"`
+	// ProviderConfig is the optional extra provider config overriding same-name instance properties.
+	ProviderConfig map[string]any `json:"provider_config,omitempty"`
+}
+
+// Validate 校验 TFConfigKeysReq。
+func (req *TFConfigKeysReq) Validate() error {
+	if req == nil {
+		return errors.New("tf config keys request is nil")
+	}
+	if err := validator.Validate.Struct(req); err != nil {
+		return err
+	}
+	if err := validatePluginName(req.PluginName); err != nil {
+		return err
+	}
+	if strings.TrimSpace(req.PluginInstanceID) == "" {
+		return errors.New("plugin_instance_id is required")
+	}
+	return nil
+}
+
+// TFConfigKeysResult 计算 TF 插件进程池路由 key 结果。
+type TFConfigKeysResult struct {
+	// ProviderInsKey is the SHA-256 digest of effective values for fields declared by the plugin instance.
+	ProviderInsKey string `json:"provider_ins_key"`
+	// ProviderConfigKey is the SHA-256 digest of the full merged provider configuration.
+	ProviderConfigKey string `json:"provider_config_key"`
 }

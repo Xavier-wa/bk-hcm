@@ -21,9 +21,12 @@ package iacplugin
 
 import (
 	"net/http"
+	"strings"
 
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/rest"
 )
@@ -90,7 +93,7 @@ func (s *svc) Execute(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Execute(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Execute)
 	if err != nil {
 		logs.Errorf("execute plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -150,7 +153,7 @@ func (s *svc) Plan(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Plan(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Plan)
 	if err != nil {
 		logs.Errorf("plan plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -170,7 +173,7 @@ func (s *svc) Validate(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Validate(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Validate)
 	if err != nil {
 		logs.Errorf("validate config for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -190,7 +193,7 @@ func (s *svc) Import(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Import(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Import)
 	if err != nil {
 		logs.Errorf("import resource for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -210,7 +213,7 @@ func (s *svc) Refresh(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Refresh(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Refresh)
 	if err != nil {
 		logs.Errorf("refresh resource for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -230,7 +233,7 @@ func (s *svc) ReadData(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.ReadData(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.ReadData)
 	if err != nil {
 		logs.Errorf("read_data for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -257,4 +260,50 @@ func (s *svc) List(cts *rest.Contexts) (any, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// dispatch 调用北向路由：若请求指向本副本管理的本地 TF 插件，先解析 X-Trigger-Drain 到 common.TriggerDrain；
+// 执行完成后，对本地 TF 插件或返回 IaCPluginPoolNotExecuted 的响应写入 X-Pool-Snap。
+// 第三方HTTP插件请求不受影响
+func dispatch[Req, Resp any](s *svc, cts *rest.Contexts, req *Req, common *proto.CommonInstanceReq,
+	call func(*kit.Kit, *Req) (*Resp, error)) (*Resp, error) {
+
+	isTFPlugin := s.poolRegistry != nil && s.poolRegistry.HasPlugin(common.Plugin)
+	if isTFPlugin {
+		common.TriggerDrain = strings.EqualFold(cts.Request.HeaderParameter(constant.TriggerDrainKey), "true")
+	}
+
+	result, err := call(cts.Kit, req)
+	notExecuted := err != nil && errf.Error(err).Code == errf.IaCPluginPoolNotExecuted
+	if isTFPlugin || notExecuted {
+		s.writePoolSnapshot(cts, common, notExecuted)
+	}
+	return result, err
+}
+
+func (s *svc) writePoolSnapshot(cts *rest.Contexts, common *proto.CommonInstanceReq, refresh bool) {
+	if s.poolRegistry == nil {
+		return
+	}
+
+	var (
+		seq      int64
+		snapshot []byte
+	)
+	if refresh {
+		var refreshErr error
+		seq, snapshot, refreshErr = s.poolRegistry.RefreshSnapshot()
+		if refreshErr != nil {
+			logs.Warnf("refresh pool snapshot on not_executed failed, err: %v, plugin: %s, rid: %s",
+				refreshErr, common.Plugin, cts.Kit.Rid)
+			seq, snapshot = s.poolRegistry.Snapshot()
+		}
+	} else {
+		seq, snapshot = s.poolRegistry.Snapshot()
+	}
+	if len(snapshot) > 0 {
+		cts.SetHeader(constant.PoolSnapshotKey, string(snapshot))
+	}
+	logs.Infof("northbound pool route finished, plugin: %s, instance: %s, trigger_drain: %t, snap_seq: %d, rid: %s",
+		common.Plugin, common.PluginInstanceID, common.TriggerDrain, seq, cts.Kit.Rid)
 }

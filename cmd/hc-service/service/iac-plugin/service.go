@@ -25,6 +25,7 @@ import (
 
 	httpplugin "hcm/cmd/hc-service/logics/iac-plugin/http-plugin"
 	"hcm/cmd/hc-service/logics/iac-plugin/router"
+	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
 	"hcm/cmd/hc-service/service/capability"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
 	"hcm/pkg/criteria/errf"
@@ -34,13 +35,18 @@ import (
 
 // InitService initialize the iac plugin service.
 func InitService(c *capability.Capability) {
-	s := &svc{httpPlugin: c.HTTPPlugin, router: c.PluginRouter}
+	s := &svc{
+		httpPlugin:   c.HTTPPlugin,
+		router:       c.PluginRouter,
+		poolRegistry: c.PoolRegistry,
+	}
 
 	h := rest.NewHandler()
 
 	h.Add("RegisterHTTPIaCPlugin", http.MethodPost, "/iac_plugins/http/register", s.RegisterHTTPIaCPlugin)
 	h.Add("UpgradeHTTPIaCPlugin", http.MethodPost, "/iac_plugins/http/upgrade", s.UpgradeHTTPIaCPlugin)
 	h.Add("UpdateHTTPIaCPlugin", http.MethodPost, "/iac_plugins/http/update", s.UpdateHTTPIaCPlugin)
+	h.Add("GetTFConfigKeys", http.MethodPost, "/iac_plugins/tf/config_keys", s.GetTFConfigKeys)
 
 	s.initNorthboundRoutes(h)
 
@@ -48,8 +54,9 @@ func InitService(c *capability.Capability) {
 }
 
 type svc struct {
-	httpPlugin *httpplugin.Service
-	router     *router.Service
+	httpPlugin   *httpplugin.Service
+	router       *router.Service
+	poolRegistry *pool.PluginRegistry
 }
 
 // RegisterHTTPIaCPlugin 注册 http 插件。
@@ -106,6 +113,28 @@ func (s *svc) UpdateHTTPIaCPlugin(cts *rest.Contexts) (any, error) {
 	result, err := s.httpPlugin.Update(cts.Kit, req)
 	if err != nil {
 		logs.Errorf("update http iac plugin %s failed, err: %v, rid: %s", req.PluginName, err, cts.Kit.Rid)
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// GetTFConfigKeys 计算 TF 插件实例与 provider_config 合并后的进程池路由 key。
+func (s *svc) GetTFConfigKeys(cts *rest.Contexts) (any, error) {
+	req := new(proto.TFConfigKeysReq)
+	if err := cts.DecodeInto(req); err != nil {
+		return nil, errf.NewFromErr(errf.DecodeRequestFailed, err)
+	}
+
+	if err := req.Validate(); err != nil {
+		logs.Errorf("validate tf config keys request failed, err: %v, rid: %s", err, cts.Kit.Rid)
+		return nil, errf.NewFromErr(errf.InvalidParameter, err)
+	}
+
+	result, err := s.router.GetTFConfigKeys(cts.Kit, req)
+	if err != nil {
+		logs.Errorf("get tf config keys failed, err: %v, plugin: %s, instance: %s, rid: %s",
+			err, req.PluginName, req.PluginInstanceID, cts.Kit.Rid)
 		return nil, err
 	}
 

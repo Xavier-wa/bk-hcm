@@ -173,6 +173,11 @@ func TestNorthboundClient_PostStateAndQueryEndpoints(t *testing.T) {
 				Items:         []coreplugin.ListItem{{ImportID: "10086", State: map[string]any{"id": float64(1)}}},
 				NextPageToken: "next-tok",
 			})
+		case "/api/v1/hc/iac_plugins/tf/config_keys":
+			writeJSONOK(w, &proto.TFConfigKeysResult{
+				ProviderInsKey:    "ins-key-hash",
+				ProviderConfigKey: "cfg-key-hash",
+			})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -204,4 +209,13 @@ func TestNorthboundClient_PostStateAndQueryEndpoints(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, listRes.Items, 1)
 	assert.Equal(t, "next-tok", listRes.NextPageToken)
+
+	keysRes, err := cli.GetTFConfigKeys(kt, &proto.TFConfigKeysReq{
+		PluginName:       "tencentcloud",
+		PluginInstanceID: "inst-1",
+		ProviderConfig:   map[string]any{"region": "ap-guangzhou"},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "ins-key-hash", keysRes.ProviderInsKey)
+	assert.Equal(t, "cfg-key-hash", keysRes.ProviderConfigKey)
 }

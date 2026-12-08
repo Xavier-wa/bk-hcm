@@ -173,6 +173,12 @@ func (r *PluginRegistry) StartSync() {
 	go r.syncLoop()
 }
 
+// HasPlugin reports whether pluginName is a local Terraform plugin managed by this registry.
+func (r *PluginRegistry) HasPlugin(pluginName string) bool {
+	_, ok := r.entries[pluginName]
+	return ok
+}
+
 // GetPool returns the process pool for pluginName, or ErrPluginNotEnabled if unavailable.
 func (r *PluginRegistry) GetPool(pluginName string) (*PluginPool, error) {
 	r.mu.RLock()

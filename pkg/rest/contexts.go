@@ -140,6 +140,11 @@ func (c *Contexts) WithStatusCode(statusCode int) *Contexts {
 	return c
 }
 
+// SetHeader sets a response header; takes effect on both success and error responses.
+func (c *Contexts) SetHeader(key, value string) {
+	c.resp.Header().Set(key, value)
+}
+
 func (c *Contexts) respFile(resp FileDownloadResp) {
 	c.resp.AddHeader("Content-Type", resp.ContentType())
 	c.resp.AddHeader("Content-Disposition", resp.ContentDisposition())
