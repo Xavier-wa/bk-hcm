@@ -22,10 +22,12 @@ package pool
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
 	"hcm/cmd/hc-service/logics/tfruntime"
+	"hcm/pkg/cc"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/kit"
@@ -33,6 +35,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	cc.InitRuntime(new(cc.HCServiceSetting))
+	os.Exit(m.Run())
+}
 
 var baseTime = time.Date(2026, 10, 23, 10, 0, 0, 0, time.UTC)
 

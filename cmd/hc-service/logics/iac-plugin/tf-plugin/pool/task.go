@@ -28,6 +28,7 @@ import (
 	"hcm/cmd/hc-service/logics/tfruntime"
 	"hcm/cmd/hc-service/logics/tfruntime/codec"
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
+	"hcm/pkg/api/core"
 	"hcm/pkg/criteria/constant"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
@@ -222,7 +223,7 @@ func (p *PluginPool) finishClosedLocked(proc *pluginProcess) bool {
 }
 
 func (p *PluginPool) taskKit(timeout time.Duration) (*kit.Kit, context.CancelFunc) {
-	kt := kit.New()
+	kt := core.NewBackendKit()
 	ctx, cancel := context.WithTimeout(p.ctx, timeout)
 	kt.Ctx = context.WithValue(ctx, constant.RidKey, kt.Rid)
 	return kt, cancel
