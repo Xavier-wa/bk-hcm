@@ -27,7 +27,7 @@ import (
 	"sync"
 	"time"
 
-	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"

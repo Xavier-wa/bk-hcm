@@ -26,7 +26,7 @@ import (
 	"sync"
 	"testing"
 
-	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/cmd/hc-service/logics/tfruntime/codec"
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	coreplugin "hcm/pkg/api/core/plugin"

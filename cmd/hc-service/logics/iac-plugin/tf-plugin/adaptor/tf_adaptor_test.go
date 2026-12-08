@@ -32,6 +32,7 @@ import (
 	"testing"
 
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
+	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/cmd/hc-service/logics/tfruntime/codec"
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/cmd/hc-service/types"
@@ -664,6 +665,7 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		PluginName:    "tencentcloud",
 		PluginVersion: "1.81.5",
 		ExecPath:      "/nonexistent/terraform-provider-tencentcloud",
+		SchemaManager: pluginschema.NewSchemaManager(nil, 0),
 		Config: pool.PoolConfig{
 			MaxProcesses: 2,
 		},
@@ -676,26 +678,37 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		"secret_key": secretMarker,
 	}
 
-	// 空实例 ID 与不可序列化配置在 Acquire 阶段返回 ErrInvalidRequest，映射为 InvalidParameter 且不泄露密钥
-	_, emptyInstErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), "", props)
+	// 缺少实例标识或配置 key 在 Acquire 阶段返回 ErrInvalidRequest，映射为 InvalidParameter 且不泄露密钥
+	_, emptyInstErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), pool.AcquireRequest{
+		ProviderInsID:     "",
+		ProviderInsKey:    "ins-key-01",
+		ProviderConfigKey: "cfg-key-01",
+		Config:            props,
+	})
 	require.Error(t, emptyInstErr)
 	assert.Equal(t, errf.InvalidParameter, errf.Error(emptyInstErr).Code)
 	assert.NotContains(t, emptyInstErr.Error(), secretMarker)
 
-	badProps := map[string]any{
-		"secret_key": secretMarker,
-		"invalid_fn": make(chan int),
-	}
-	_, badCfgErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), "inst-sec-01", badProps)
-	require.Error(t, badCfgErr)
-	assert.Equal(t, errf.InvalidParameter, errf.Error(badCfgErr).Code)
-	assert.NotContains(t, badCfgErr.Error(), secretMarker)
+	_, emptyCfgKeyErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), pool.AcquireRequest{
+		ProviderInsID:     "inst-sec-01",
+		ProviderInsKey:    "ins-key-01",
+		ProviderConfigKey: "",
+		Config:            props,
+	})
+	require.Error(t, emptyCfgKeyErr)
+	assert.Equal(t, errf.InvalidParameter, errf.Error(emptyCfgKeyErr).Code)
+	assert.NotContains(t, emptyCfgKeyErr.Error(), secretMarker)
 
-	// 关闭进程池后 Acquire 返回 ErrPoolClosed，映射为 Aborted 且不泄露密钥
+	// 关闭进程池后 Acquire 返回 ErrPoolClosed，映射为 IaCPluginPoolNotExecuted 且不泄露密钥
 	require.NoError(t, p.Close(context.Background()))
-	_, acquireErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), "inst-sec-01", props)
+	_, acquireErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), pool.AcquireRequest{
+		ProviderInsID:     "inst-sec-01",
+		ProviderInsKey:    "ins-key-01",
+		ProviderConfigKey: "cfg-key-01",
+		Config:            props,
+	})
 	require.Error(t, acquireErr)
-	assert.Equal(t, errf.Aborted, errf.Error(acquireErr).Code)
+	assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(acquireErr).Code)
 	assert.NotContains(t, acquireErr.Error(), secretMarker)
 
 	// 再触发一次 RPC 通信失败，断言日志与错误中均不包含敏感凭证特征串

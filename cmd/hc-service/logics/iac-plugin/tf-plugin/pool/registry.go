@@ -26,7 +26,7 @@ import (
 	"sync"
 	"time"
 
-	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/pkg/api/core"
 	coreplugin "hcm/pkg/api/core/plugin"

@@ -50,6 +50,14 @@ func NewSchemaManager(dataCli *dataservice.Client, cacheTTL time.Duration) *Sche
 	}
 }
 
+// Close stops background refresh tasks held by the internal schema cache.
+func (m *SchemaManager) Close() {
+	if m == nil || m.cache == nil {
+		return
+	}
+	m.cache.Close()
+}
+
 // SyncSchema 通过 getter 获取 Schema，对照 iac_plugin 与南向规则校验，
 // 幂等且防篡改地写入 iac_plugin_schema，不写入本地缓存。
 func (m *SchemaManager) SyncSchema(kt *kit.Kit, getter SchemaGetter) (*SyncSchemaResult, error) {

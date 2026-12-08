@@ -78,10 +78,19 @@ func (s *Service) acquireTFAdaptor(kt *kit.Kit, routeCtx *RouteContext, instance
 	if err != nil {
 		logs.Errorf("get process pool for plugin %s failed, err: %v, rid: %s",
 			routeCtx.Plugin.PluginName, err, kt.Rid)
+		if pool.IsNotExecuted(err) {
+			return nil, errf.Newf(errf.IaCPluginPoolNotExecuted,
+				"get process pool for plugin %s failed: %v", routeCtx.Plugin.PluginName, err)
+		}
 		return nil, errf.Newf(errf.Aborted,
 			"get process pool for plugin %s failed: %v", routeCtx.Plugin.PluginName, err)
 	}
-	return adaptor.NewTFPluginAdaptor(kt, pluginPool, routeCtx.Schema, instanceID, routeCtx.Properties)
+	return adaptor.NewTFPluginAdaptor(kt, pluginPool, routeCtx.Schema, pool.AcquireRequest{
+		ProviderInsID:     instanceID,
+		ProviderInsKey:    routeCtx.ProviderInsKey,
+		ProviderConfigKey: routeCtx.ProviderConfigKey,
+		Config:            routeCtx.Properties,
+	})
 }
 
 // Resolve 校验插件启用状态、Schema 类型与能力位以及实例归属关系，构造路由上下文。

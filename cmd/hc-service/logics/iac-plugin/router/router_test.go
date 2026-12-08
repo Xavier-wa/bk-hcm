@@ -731,11 +731,12 @@ func setupTFProviderRouterFixture(t testing.TB) (*mockDataStore, *Service, *pool
 		ExecPath:      selfExec,
 	}
 	plugins := map[string]discovery.PluginEntry{"tencentcloud": entry}
-	reg, err := pool.NewPluginRegistry(dataCli, plugins, pool.PluginRegistryOptions{
+	reg, err := pool.NewPluginRegistry(dataCli, schemaMgr, plugins, pool.PluginRegistryOptions{
+		MaxTotalProcesses: 2,
 		Pool: pool.PoolConfig{
 			MaxProcesses:        2,
 			MaxLeasesPerProcess: 60,
-			MinIdleProcesses:    1,
+			MinUnbindProcesses:  1,
 		},
 		CheckInterval: time.Hour,
 	})
@@ -888,7 +889,7 @@ func TestRouter_TFProviderSecretRedactionAnd50GoroutinesConcurrent(t *testing.T)
 		Config:            map[string]any{"a": 1},
 	})
 	require.Error(t, failErr)
-	assert.Equal(t, errf.Aborted, errf.Error(failErr).Code)
+	assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(failErr).Code)
 	assert.NotContains(t, failErr.Error(), secretMarker)
 
 	logs.CloseLogs()
@@ -934,11 +935,13 @@ func TestRouter_TFProviderPoolBusyFastFailAndRecovery(t *testing.T) {
 	plugins := map[string]discovery.PluginEntry{
 		"tencentcloud": {PluginName: "tencentcloud", PluginVersion: "1.81.5", ExecPath: selfExec},
 	}
-	reg, err := pool.NewPluginRegistry(dataCli, plugins, pool.PluginRegistryOptions{
+	reg, err := pool.NewPluginRegistry(dataCli, schemaMgr, plugins, pool.PluginRegistryOptions{
+		MaxTotalProcesses: 1,
 		Pool: pool.PoolConfig{
 			MaxProcesses:        1,
 			MaxLeasesPerProcess: 1,
-			MinIdleProcesses:    1,
+			MinUnbindProcesses:  1,
+			MinProcessAge:       time.Millisecond,
 		},
 		CheckInterval: time.Hour,
 	})
@@ -959,24 +962,27 @@ func TestRouter_TFProviderPoolBusyFastFailAndRecovery(t *testing.T) {
 		Plugin: "tencentcloud", PluginInstanceID: "tc-inst", TypeName: "tencentcloud_host",
 	}
 
-	// 等待唯一预热进程就绪并占满其唯一租约槽位后，无队列进程池对新请求立即快速失败返回 Aborted，不排队阻塞
+	// 等待唯一预热进程就绪并占满其唯一租约槽位后，无队列进程池对新请求立即快速失败返回 IaCPluginPoolNotExecuted，不排队阻塞
 	var heldLease *pool.Lease
 	require.Eventually(t, func() bool {
 		var acqErr error
 		heldLease, acqErr = p.Acquire(kt, pool.AcquireRequest{
-			InstanceID: "other-inst",
-			Config:     map[string]any{"region": "ap-shanghai"},
+			ProviderInsID:     "other-inst",
+			ProviderInsKey:    "other-inst-key",
+			ProviderConfigKey: "other-cfg-key",
+			Config:            map[string]any{"region": "ap-shanghai"},
 		})
 		return acqErr == nil
 	}, 3*time.Second, 20*time.Millisecond)
 
 	_, busyErr := r.Execute(kt, &proto.ExecuteReq{CommonInstanceReq: commonRes, Config: map[string]any{"a": 1}})
 	require.Error(t, busyErr)
-	assert.Equal(t, errf.Aborted, errf.Error(busyErr).Code)
+	assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(busyErr).Code)
 	assert.NotContains(t, busyErr.Error(), "SK_TF_SUPER_SECRET_999")
 
-	// 归还租约后，空闲进程可被重配为 tc-inst 并正常执行
+	// 归还租约后，空闲进程可被置换为 tc-inst 并正常执行
 	heldLease.Release()
+	time.Sleep(5 * time.Millisecond)
 	execRes, err := r.Execute(kt, &proto.ExecuteReq{CommonInstanceReq: commonRes, Config: map[string]any{"a": 1}})
 	require.NoError(t, err)
 	assert.Equal(t, enumor.IaCPluginTaskStatusSucceeded, execRes.Status)
@@ -1016,7 +1022,10 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 
 	dataCli := newMockDataService(store)
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
-	r, err := New(dataCli, schemaMgr, nil, nil, nil)
+	localPlugins := map[string]discovery.PluginEntry{
+		"tcloud": {PluginName: "tcloud", PluginVersion: "1.0.0"},
+	}
+	r, err := New(dataCli, schemaMgr, nil, nil, localPlugins)
 	require.NoError(t, err)
 	kt := kit.New()
 
@@ -1054,7 +1063,7 @@ func TestRouter_ResolveProviderConfig(t *testing.T) {
 		psNoCfg := newTestPluginSchema("tcloud", "1.0.0", cap)
 		psNoCfg.ConfigSchema = nil
 		store.schemas[coreplugin.PluginInfo{Name: "tcloud", Version: "1.0.0"}] = psNoCfg
-		rNoCfg, err := New(dataCli, pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL), nil, nil, nil)
+		rNoCfg, err := New(dataCli, pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL), nil, nil, localPlugins)
 		require.NoError(t, err)
 
 		_, err = rNoCfg.Resolve(kt, proto.CommonInstanceReq{

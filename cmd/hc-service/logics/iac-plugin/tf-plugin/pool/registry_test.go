@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	pluginschema "hcm/cmd/hc-service/logics/plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/cmd/hc-service/logics/tfruntime"
 	coreplugin "hcm/pkg/api/core/plugin"
