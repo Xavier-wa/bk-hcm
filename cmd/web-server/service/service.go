@@ -205,6 +205,9 @@ func (s *Service) ListenAndServeRest() error {
 	container.Add(s.apiSet())
 	container.Add(s.proxyApiSet("/api/v1/cloud"))
 	container.Add(s.proxyApiSet("/api/v1/account"))
+	// env-tiyan-backend MOCK
+	container.Add(s.proxyApiSet("/api/v1/iac"))
+
 	container.Add(s.indexSet())
 
 	root.Handle("/", container)
